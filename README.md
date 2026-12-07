@@ -16,7 +16,8 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - **Add apps:** drag any window onto a group's tab bar (it lights up: "Add Slack to this group"), click **+** on the bar, or menu bar icon → *Add <App> to*.
 - **Switch tabs:** click a tab, or press **⌘J** (previous) / **⌘K** (next) while a grouped app is in front.
 - **Reorder tabs:** drag a tab left or right.
-- **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **×**, or right-click → *Remove*.
+- **Tab buttons:** hover a tab to show **⏻** (quit the app), **−** (remove it from the group) and **×** (close its window). Each button has a tooltip, and the same actions are in the tab's right-click menu. Closing or quitting the tab you're on shows the nearest tab first.
+- **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **−**, or right-click → *Remove*.
 - **Edit a group:** right-click a tab → *Edit Group…* (apps and name in one window), or click the group name on the bar to rename it.
 - **Ungroup:** right-click a tab → *Ungroup All*, or use the menu bar icon.
 - **Tab bar style:** menu bar icon → *Tab Bar* → *Standard* / *Compact*, and *Auto-Hide* (the bar floats over the window and only appears when the pointer touches its top edge). *Animate Tab Switching* turns the sliding highlight on or off.
@@ -30,6 +31,8 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - When tabs get narrow they shrink to icons; hover one to see its name.
 - Hidden apps' windows are kept at the group's size in the background, so switching tabs is just show/hide.
 - If you close a tab's window, the group switches to the nearest app (like closing a browser tab) and the closed tab dims: click it to reopen the window.
+- Clicking the tab of an app that isn't open opens it in the background. The tab shows a spinner,
+  and the group switches to it once its window is ready.
 - Apps stay in their group after they quit. When one opens again in the background (e.g. at login), Huddle tucks it into its group instead of leaving it loose.
 - The bar hides while you drag or resize the window, then fades back in when you let go.
 - Windows can't be pushed up into the tab bar's space. Huddle keeps them just below it.
@@ -40,7 +43,9 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 ## Limits
 
 - Tabs are per app: all of an app's windows hide or show together.
-- Keep a group's apps on the same Space. macOS shows a window again on the Space it came from.
+- If you switch to a tab whose window is on another Space, Huddle first moves that app's windows
+  to the group's Space, so you stay where you are. All of the app's windows move, since tabs are
+  per app. After a ⌘Tab, macOS has already taken you to the app's Space, so the group follows you there.
 - Uses a few private macOS window-server calls (window ID lookup and Space assignment), so a
   future macOS update could break them.
 

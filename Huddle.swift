@@ -56,7 +56,37 @@ enum Spaces {
     static func of(_ wid: Int) -> UInt64? {
         (CGSCopySpacesForWindows(cid, 0x7, [wid] as CFArray) as? [UInt64])?.first
     }
+    /// Moves one of *our own* windows (the window server refuses this for other apps' windows).
     static func move(_ wid: Int, to space: UInt64) { CGSMoveWindowsToManagedSpace(cid, [wid] as CFArray, space) }
+
+    /// The call behind the Dock's "Options → Assign To". Unlike moving a window, it works on other
+    /// apps. Looked up at runtime so Huddle still launches if a macOS update removes it.
+    private typealias AssignFn = @convention(c) (Int32, pid_t, UInt64) -> Int32
+    private static let assign: AssignFn? = {
+        guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let f = dlsym(sky, "SLSProcessAssignToSpace") else { return nil }
+        return unsafeBitCast(f, to: AssignFn.self)
+    }()
+    /// Moves all of an app's windows to `space` (also while it's hidden): assign the app to that
+    /// Space, then back to "None", so no lasting assignment is left behind.
+    static func moveApp(_ pid: pid_t, to space: UInt64) {
+        guard let assign else { return }
+        _ = assign(cid, pid, space)
+        _ = assign(cid, pid, 0)
+    }
+    /// Spaces holding the app's normal-size windows, straight from the window server
+    /// (Accessibility often can't see a window on another Space).
+    static func ofApp(_ pid: pid_t) -> Set<UInt64> {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        var found = Set<UInt64>()
+        for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
+            guard let id = w[kCGWindowNumber as String] as? Int, let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width >= 300, r.height >= 200,
+                  let s = of(id) else { continue }
+            found.insert(s)
+        }
+        return found
+    }
 }
 
 // MARK: - Accessibility helpers
@@ -127,6 +157,12 @@ enum AX {
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+    }
+    /// Presses the window's close (red) button. Works on hidden apps' windows too.
+    @discardableResult
+    static func close(_ w: AXUIElement) -> Bool {
+        guard let b = element(w, kAXCloseButtonAttribute) else { return false }
+        return AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
     }
     static func windowID(_ w: AXUIElement) -> CGWindowID? {
         var id: CGWindowID = 0
@@ -277,6 +313,7 @@ final class FillView: NSView {
     var radius: CGFloat = 6 { didSet { needsDisplay = true } }
     override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
     required init?(coder: NSCoder) { fatalError() }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }   // decoration only; clicks go to what's under it
     override var wantsUpdateLayer: Bool { true }
     override func updateLayer() {
         layer?.backgroundColor = color.cgColor
@@ -307,14 +344,26 @@ final class BadgeView: NSView {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+/// Clicking a window normally brings it to the front. For the tab bar that would put its corner-fill
+/// strip over the top of the app window until the next refresh (a flicker just below the tabs), so
+/// every view on the bar asks AppKit not to reorder the bar when clicked.
+final class BarContent: NSView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
+}
+
 // MARK: - Tab view
 
-final class TabView: NSView {
+final class TabView: NSView, NSViewToolTipOwner {
     enum Kind { case app, name, add }
     let kind: Kind
     let bid: String?
     var onClick: (() -> Void)?
-    var onClose: (() -> Void)?
+    // Hover buttons on an app tab. A nil callback means that button isn't shown.
+    var onQuit: (() -> Void)?
+    var onRemove: (() -> Void)?
+    var onCloseWindow: (() -> Void)?
     var menuProvider: (() -> NSMenu)?
     var onDragBegan: ((TabView, NSPoint) -> Void)?
     var onDragMoved: ((TabView, NSPoint) -> Void)?
@@ -325,7 +374,6 @@ final class TabView: NSView {
         didSet {
             guard iconOnly != oldValue else { return }
             label.isHidden = iconOnly
-            toolTip = baseTooltip ?? (iconOnly ? title : nil)
             needsLayout = true
             needsDisplay = true
         }
@@ -333,32 +381,68 @@ final class TabView: NSView {
     private let title: String
     private let baseTooltip: String?
     private let dimmed: Bool
-    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
-    private var overClose = false { didSet { if overClose != oldValue { needsDisplay = true } } }
+    // The label makes room for the buttons only while hovering, so tabs show more of the name otherwise.
+    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true; needsLayout = true } } }
+    private var hoveredButton: Int? { didSet { if hoveredButton != oldValue { needsDisplay = true } } }
     private let label = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
     private let badgeView = BadgeView()
-    private var showsClose: Bool { onClose != nil && !iconOnly }
-    private var closeRect: NSRect { NSRect(x: bounds.width - 21, y: (bounds.height - 16) / 2, width: 16, height: 16) }
-    private static let xmark = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Remove from group")?
-        .withSymbolConfiguration(.init(pointSize: 8, weight: .bold))
+    private var spinner: NSProgressIndicator?
+    private var tips: [NSView.ToolTipTag: String] = [:]
+
+    private struct HoverButton { let image: NSImage?; let tip: String; let action: () -> Void }
+    private static func symbol(_ name: String, _ description: String) -> NSImage? {
+        NSImage(systemSymbolName: name, accessibilityDescription: description)?
+            .withSymbolConfiguration(.init(pointSize: 8, weight: .bold))
+    }
+    private static let quitImage = symbol("power", "Quit")
+    private static let removeImage = symbol("minus", "Remove from group")
+    private static let closeImage = symbol("xmark", "Close window")
+    /// Left to right: quit, remove from group, close window. The × stays rightmost like a browser
+    /// tab's, and quit sits farthest from it.
+    private var buttons: [HoverButton] {
+        guard kind == .app, !iconOnly else { return [] }
+        var b: [HoverButton] = []
+        if let onQuit { b.append(HoverButton(image: Self.quitImage, tip: "Quit \(title)", action: onQuit)) }
+        if let onRemove { b.append(HoverButton(image: Self.removeImage, tip: "Remove \(title) from group", action: onRemove)) }
+        if let onCloseWindow { b.append(HoverButton(image: Self.closeImage, tip: "Close \(title) window", action: onCloseWindow)) }
+        return b
+    }
+    private func buttonRect(_ i: Int, of n: Int) -> NSRect {
+        NSRect(x: bounds.width - 21 - CGFloat(n - 1 - i) * 18, y: (bounds.height - 16) / 2, width: 16, height: 16)
+    }
+    /// The hover button under a point in window coordinates.
+    private func button(at windowPoint: NSPoint) -> Int? {
+        let p = convert(windowPoint, from: nil)
+        let n = buttons.count
+        return (0..<n).first { buttonRect($0, of: n).insetBy(dx: -1, dy: -3).contains(p) }
+    }
 
     /// Width that fits the whole title (used for the group-name label).
     var fittingWidth: CGFloat { label.intrinsicContentSize.width + 20 }
 
     init(kind: Kind, title: String, bid: String? = nil, icon: NSImage? = nil, dimmed: Bool = false,
-         badge: String? = nil, tooltip: String? = nil) {
+         opening: Bool = false, badge: String? = nil, tooltip: String? = nil) {
         self.kind = kind
         self.bid = bid
         self.title = title
         self.baseTooltip = tooltip
         self.dimmed = dimmed
         super.init(frame: .zero)
-        toolTip = tooltip
         if let icon {
             iconView.image = icon
             iconView.alphaValue = dimmed ? 0.45 : 1
+            iconView.isHidden = opening
             addSubview(iconView)
+        }
+        if opening {         // a spinner in place of the icon while the app opens
+            let s = NSProgressIndicator()
+            s.style = .spinning
+            s.controlSize = .small
+            s.isIndeterminate = true
+            s.startAnimation(nil)
+            addSubview(s)
+            spinner = s
         }
         if let badge {
             badgeView.text = badge
@@ -390,6 +474,7 @@ final class TabView: NSView {
 
     override func layout() {
         super.layout()
+        defer { updateToolTips() }
         let h = bounds.height
         let lh = label.intrinsicContentSize.height
         guard kind == .app else {
@@ -402,8 +487,11 @@ final class TabView: NSView {
         } else {
             iconView.frame = NSRect(x: 10, y: (h - s) / 2, width: s, height: s)
             let x = 10 + s + 6
-            label.frame = NSRect(x: x, y: (h - lh) / 2, width: max(0, bounds.width - x - (showsClose ? 24 : 8)), height: lh)
+            let n = buttons.count
+            let reserve: CGFloat = hovering && n > 0 ? CGFloat(n) * 18 + 6 : 8
+            label.frame = NSRect(x: x, y: (h - lh) / 2, width: max(0, bounds.width - x - reserve), height: lh)
         }
+        spinner?.frame = iconView.frame
         // Badge sits on the icon's top-right corner, like on the Dock.
         let b = badgeView.size
         badgeView.frame = NSRect(x: iconView.frame.maxX - (b.width < 10 ? 5 : 8),
@@ -417,38 +505,62 @@ final class TabView: NSView {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         }
-        if hovering, showsClose, let x = TabView.xmark {
-            if overClose {
+        guard hovering else { return }
+        let b = buttons
+        for (i, button) in b.enumerated() {
+            guard let symbol = button.image else { continue }
+            let r = buttonRect(i, of: b.count)
+            let over = hoveredButton == i
+            if over {
                 NSColor.labelColor.withAlphaComponent(0.15).setFill()
-                NSBezierPath(ovalIn: closeRect).fill()
+                NSBezierPath(ovalIn: r).fill()
             }
-            let color: NSColor = overClose ? .labelColor : .secondaryLabelColor
-            let img = x.withSymbolConfiguration(.init(paletteColors: [color])) ?? x
+            let color: NSColor = over ? .labelColor : .secondaryLabelColor
+            let img = symbol.withSymbolConfiguration(.init(paletteColors: [color])) ?? symbol
             let s = img.size
-            img.draw(in: NSRect(x: closeRect.midX - s.width / 2, y: closeRect.midY - s.height / 2, width: s.width, height: s.height))
+            img.draw(in: NSRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height))
         }
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    private func isOverClose(_ windowPoint: NSPoint) -> Bool {
-        showsClose && closeRect.insetBy(dx: -3, dy: -3).contains(convert(windowPoint, from: nil))
+    /// One tooltip per hover button, plus the tab's own tooltip on the rest of it.
+    private func updateToolTips() {
+        removeAllToolTips()
+        tips = [:]
+        let b = buttons
+        var rest = bounds
+        if !b.isEmpty {
+            rest.size.width = max(0, buttonRect(0, of: b.count).minX - 2)
+            for (i, button) in b.enumerated() { tips[addToolTip(buttonRect(i, of: b.count), owner: self, userData: nil)] = button.tip }
+        }
+        if let t = baseTooltip ?? (iconOnly ? title : nil) { tips[addToolTip(rest, owner: self, userData: nil)] = t }
     }
-    override func mouseEntered(with event: NSEvent) { hovering = true; overClose = isOverClose(event.locationInWindow) }
-    override func mouseMoved(with event: NSEvent) { hovering = true; overClose = isOverClose(event.locationInWindow) }
-    override func mouseExited(with event: NSEvent) { hovering = false; overClose = false }
+    func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
+        tips[tag] ?? ""
+    }
 
-    /// Click, click the ×, or drag (to reorder / drag off the bar).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // Keep the bar from jumping in front of the app window when clicked (see BarContent).
+    // Clicks on the label, icon or badge count as clicks on the tab, so this view decides.
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
+    override func mouseEntered(with event: NSEvent) { hovering = true; hoveredButton = button(at: event.locationInWindow) }
+    override func mouseMoved(with event: NSEvent) { hovering = true; hoveredButton = button(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) { hovering = false; hoveredButton = nil }
+
+    /// Click, click a hover button, or drag (to reorder / drag off the bar).
     override func mouseDown(with event: NSEvent) {
+        NSApp.preventWindowOrdering()
         if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
         guard let window else { return }
         let start = event.locationInWindow
-        let startedOnClose = isOverClose(start)
+        // Buttons only count while they're showing (the pointer has been seen over the tab).
+        let startButton = hovering ? button(at: start) : nil
         var last = start
         var dragging = false
         tracking: while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
             last = e.locationInWindow
             guard e.type == .leftMouseDragged else { break tracking }
-            if !dragging, onDragBegan != nil, !startedOnClose, hypot(last.x - start.x, last.y - start.y) > 4 {
+            if !dragging, onDragBegan != nil, startButton == nil, hypot(last.x - start.x, last.y - start.y) > 4 {
                 dragging = true
                 hovering = false
                 onDragBegan?(self, start)
@@ -456,11 +568,13 @@ final class TabView: NSView {
             if dragging { onDragMoved?(self, last) }
         }
         if dragging { onDragEnded?(self, last) }
-        else if startedOnClose { if isOverClose(last) { onClose?() } }
+        else if let i = startButton { let b = buttons; if button(at: last) == i, b.indices.contains(i) { b[i].action() } }
         else if bounds.contains(convert(last, from: nil)) { onClick?() }
     }
     override func rightMouseDown(with event: NSEvent) {
-        if let m = menuProvider?() { NSMenu.popUpContextMenu(m, with: event, for: self) }
+        NSApp.preventWindowOrdering()
+        // At a screen point, not tied to the bar's window (see the + button in TabBar.rebuild).
+        if let m = menuProvider?() { m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
     }
 }
 
@@ -474,7 +588,7 @@ final class TabBar: NSPanel {
     private var structure = ""
     private var activeBid: String?
     private let background: NSView
-    private let container = NSView()
+    private let container = BarContent()
     private let highlight = FillView()
     private var nameView: TabView?
     private var tabViews: [TabView] = []
@@ -546,7 +660,7 @@ final class TabBar: NSPanel {
         group = g
         guard draggingTab == nil else { return }      // don't rebuild under a tab being dragged
         let s = Prefs.style.rawValue + "|" + (g.title ?? "") + "|" + g.members.map { bid in
-            "\(bid):\(Apps.running(bid) == nil ? 0 : 1)\(g.windowless.contains(bid) ? "w" : ""):\(DockBadges.current[bid] ?? "-")"
+            "\(bid):\(Apps.running(bid) == nil ? 0 : 1)\(g.windowless.contains(bid) ? "w" : "")\(g.opening == bid ? "o" : ""):\(DockBadges.current[bid] ?? "-")"
         }.joined(separator: ",")
         if s != structure {
             structure = s
@@ -574,16 +688,22 @@ final class TabBar: NSPanel {
             let running = Apps.running(bid) != nil
             let windowless = running && g.windowless.contains(bid)
             let name = Apps.name(bid)
-            let tip = !running ? "\(name) isn't open. Click to open it."
+            let opening = g.opening == bid
+            let tip = opening ? "Opening \(name)…"
+                : !running ? "\(name) isn't open. Click to open it."
                 : windowless ? "\(name) has no open window. Click to reopen it." : nil
             let t = TabView(kind: .app, title: name, bid: bid, icon: Apps.icon(bid), dimmed: !running || windowless,
-                            badge: DockBadges.current[bid], tooltip: tip)
+                            opening: opening, badge: DockBadges.current[bid], tooltip: tip)
             t.active = bid == g.activeBid
             t.onClick = { [weak g] in
                 guard let g, let i = g.members.firstIndex(of: bid) else { return }
                 Huddle.shared.switchTo(g, i, activate: true)
             }
-            t.onClose = { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } }
+            t.onRemove = { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } }
+            if running { t.onQuit = { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } } }
+            if running && !windowless {
+                t.onCloseWindow = { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } }
+            }
             t.menuProvider = { [weak g] in
                 guard let g, let i = g.members.firstIndex(of: bid) else { return NSMenu() }
                 return Huddle.shared.tabMenu(g, i)
@@ -596,8 +716,11 @@ final class TabBar: NSPanel {
         }
         let plus = TabView(kind: .add, title: "+", tooltip: "Add an app to this group")
         plus.onClick = { [weak g, weak plus] in
-            guard let g, let plus else { return }
-            Huddle.shared.addMenu(g).popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: plus)
+            guard let g, let plus, let window = plus.window else { return }
+            // Pop up at a screen point rather than in the bar's window: a menu tied to the bar's window
+            // raises the bar above the app window while it opens (a flicker under the tabs).
+            let p = window.convertPoint(toScreen: plus.convert(NSPoint.zero, to: nil))
+            Huddle.shared.addMenu(g).popUp(positioning: nil, at: p, in: nil)
         }
         container.addSubview(plus)
         plusView = plus
@@ -828,6 +951,8 @@ final class TabGroup {
     var revealed = false           // auto-hide: bar currently shown
     var lastHover = Date.distantPast
     var revealUntil = Date.distantPast
+    var liveUntil = Date.distantPast   // position the bar from the live (window server) frame until then
+    var opening: String?           // app being opened for this group; shown once its window exists
     let bar = TabBar()
 
     init(id: UUID = UUID(), members: [String], active: Int = 0, frame: CGRect? = nil) {
@@ -1185,7 +1310,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         g.frame = f
         if g.bar.isVisible {
-            let live = clamped == f ? g.activeWID.flatMap(Screens.liveBounds) : nil
+            let live = clamped == f && Date() < g.liveUntil ? g.activeWID.flatMap(Screens.liveBounds) : nil
             g.bar.position(above: live ?? f)
         }
     }
@@ -1246,6 +1371,7 @@ final class Huddle: NSObject, NSMenuDelegate {
                 g.dragStart = nil
                 guard g.dragging else { continue }
                 g.dragging = false
+                g.liveUntil = Date().addingTimeInterval(0.5)     // AX can lag behind for a moment
                 if let wid = g.activeWID, let live = Screens.liveBounds(wid) { g.bar.position(above: live) }
                 windowChanged(g)        // apply the "stay below the tabs" rule to the final frame
                 refreshAll()
@@ -1333,8 +1459,12 @@ final class Huddle: NSObject, NSMenuDelegate {
             if f != g.frame { g.frame = f }
         }
         let bar = g.bar
-        // Position from the live on-screen frame (the Accessibility frame lags during drags).
-        let overlay = bar.position(above: Screens.liveBounds(wid) ?? f)
+        // Position from the Accessibility frame. The window server's live frame is only used just
+        // after a drag, when AX can lag. During a Space switch the live frame includes the slide
+        // offset, which macOS also applies to the bar (it's on the same Space), so following it made
+        // the bar trail behind the window and pop in at the end.
+        let live = Date() < g.liveUntil ? Screens.liveBounds(wid) : nil
+        let overlay = bar.position(above: live ?? f)
         var justShown = false
         if !bar.isVisible {
             bar.alphaValue = 0          // order in invisibly, then move to the right Space
@@ -1378,11 +1508,14 @@ final class Huddle: NSObject, NSMenuDelegate {
         g.windowlessSince = nil
         g.windowless.insert(bid)
         // Like closing a browser tab: show the nearest app in the group that still has a window.
-        let i = g.active
-        let next = g.members.indices
+        if let next = nearestTab(g, to: g.active) { switchTo(g, next, activate: app.isActive) } else { g.bar.update(g) }
+    }
+
+    /// The closest tab to `i` whose app is open and has a window.
+    private func nearestTab(_ g: TabGroup, to i: Int) -> Int? {
+        g.members.indices
             .filter { $0 != i && Apps.running(g.members[$0]) != nil && !g.windowless.contains(g.members[$0]) }
             .min { abs($0 - i) < abs($1 - i) }
-        if let next { switchTo(g, next, activate: app.isActive) } else { g.bar.update(g) }
     }
 
     /// Marks which running members have no window at all (shown as dimmed "reopen" tabs).
@@ -1419,27 +1552,120 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     func switchTo(_ g: TabGroup, _ index: Int, activate: Bool) {
         guard g.members.indices.contains(index) else { return }
+        if g.opening != nil { g.opening = nil; g.bar.update(g) }     // a new switch cancels a pending open
+        if let app = Apps.running(g.members[index]), !isLaunching(app), hasWindow(app) {
+            show(g, index, app, activate: activate)
+        } else {
+            open(g, index, activate: activate)
+        }
+    }
+
+    /// Shows a tab whose app is open with a window: unhide it, put it in the frame, hide the others.
+    private func show(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
         let previous = g.active
+        // Work out the group's Space before anything changes (from the window it's showing now).
+        let home = activate ? space(of: g) : nil
         g.active = index
         g.revealUntil = Date().addingTimeInterval(1.2)    // auto-hide: flash the bar so you see the switch
         let bid = g.members[index]
         suppressUntil = Date().addingTimeInterval(0.5)
         switchTarget = bid
         g.bar.update(g)
-        guard let app = Apps.running(bid) else {
-            // Not open yet: launch it. When it activates, appActivated() places it.
-            g.placingUntil = Date().addingTimeInterval(10)
-            if let url = Apps.url(bid) {
-                let cfg = NSWorkspace.OpenConfiguration()
-                cfg.activates = true
-                NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
-            }
-            refreshAll()
-            return
-        }
+        if let home { bring(app, g, to: home) }
         if app.isHidden { app.unhide() }
         place(g, app, previous: previous, attempts: 15, activate: activate)
         save()
+    }
+
+    // MARK: Opening an app that isn't open (or has no window)
+
+    private func isLaunching(_ app: NSRunningApplication) -> Bool {
+        app.launchDate.map { Date().timeIntervalSince($0) < 10 } ?? false
+    }
+
+    /// Whether the app has a window anywhere. (AX can miss a window on another Space, so the window
+    /// server gets a say too.)
+    private func hasWindow(_ app: NSRunningApplication) -> Bool {
+        AX.hasAnyWindow(pid: app.processIdentifier) || !Spaces.ofApp(app.processIdentifier).isEmpty
+    }
+
+    /// The app's real window: main or not, at least 400×300 (so never a splash screen or panel).
+    private func bigWindow(_ app: NSRunningApplication) -> AXUIElement? {
+        let pid = app.processIdentifier
+        for w in [AX.mainWindow(pid: pid), AX.anyWindow(pid: pid)].compactMap({ $0 }) {
+            if let f = AX.frame(w), f.width >= 400, f.height >= 300 { return w }
+        }
+        return nil
+    }
+
+    /// Opens a tab's app in the background (or asks it for a window, like clicking its Dock icon) and
+    /// switches to it once its window exists. Until then the current tab stays on screen and the tab
+    /// shows a spinner. Switching straight away made the bar vanish and jump between tabs while the
+    /// app started up.
+    private func open(_ g: TabGroup, _ index: Int, activate: Bool) {
+        let bid = g.members[index]
+        let app = Apps.running(bid)
+        g.opening = bid
+        g.bar.update(g)
+        // An app that's still starting up (e.g. opened from the Dock) makes its own window.
+        if app.map(isLaunching) != true { request(bid, visibly: false) }
+        waitForWindow(g, bid, activate: activate, since: Date(), retried: false)
+    }
+
+    /// Launches the app, or sends a running one a "reopen" (what a Dock click does, which makes most
+    /// apps open their main window). In the background it launches hidden, so its window can be put
+    /// in the group's frame before you see it.
+    private func request(_ bid: String, visibly: Bool) {
+        let running = Apps.running(bid)
+        guard let url = running?.bundleURL ?? Apps.url(bid) else { return }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = visibly
+        cfg.hides = !visibly && running == nil
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+    }
+
+    private func waitForWindow(_ g: TabGroup, _ bid: String, activate: Bool, since start: Date, retried: Bool) {
+        guard g.opening == bid, groups.contains(where: { $0 === g }) else { return }     // cancelled
+        let app = Apps.running(bid)
+        if let app, let w = bigWindow(app) {
+            g.opening = nil
+            g.windows[bid] = w
+            g.windowless.remove(bid)
+            if let f = g.frame, AX.frame(w) != f { AX.setFrame(w, f) }     // usually while it's still hidden
+            if let i = g.members.firstIndex(of: bid) { show(g, i, app, activate: activate) }
+            return
+        }
+        let waited = Date().timeIntervalSince(start)
+        // Some apps don't make a window while hidden. If nothing shows up, ask again in the open.
+        var retried = retried
+        if !retried, waited > (app.map(isLaunching) == true ? 4 : 1.5) {
+            retried = true
+            request(bid, visibly: true)
+        }
+        guard waited < 20 else { g.opening = nil; g.bar.update(g); return }    // give up; the tab stays dim
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.waitForWindow(g, bid, activate: activate, since: start, retried: retried)
+        }
+    }
+
+    /// The Space a group is on: where its current tab's window is, else the Space you're looking at.
+    private func space(of g: TabGroup) -> UInt64 {
+        if let wid = g.activeWID, let s = Spaces.of(Int(wid)) { return s }
+        return Spaces.active
+    }
+
+    /// If the tab's window is on another Space, moves the app's windows onto the group's Space before
+    /// it's shown. Otherwise macOS would jump to that Space. Only done when you switch tabs yourself
+    /// (click, ⌘J/⌘K, menus): after a ⌘Tab, macOS has already taken you to the app's Space.
+    private func bring(_ app: NSRunningApplication, _ g: TabGroup, to space: UInt64) {
+        let pid = app.processIdentifier
+        // Usually the window this tab showed last is known (hidden apps' windows are visible to AX).
+        if let bid = app.bundleIdentifier, let w = g.windows[bid], let wid = AX.windowID(w), let s = Spaces.of(Int(wid)) {
+            if s != space { Spaces.moveApp(pid, to: space) }
+            return
+        }
+        let spaces = Spaces.ofApp(pid)
+        if !spaces.isEmpty && !spaces.contains(space) { Spaces.moveApp(pid, to: space) }
     }
 
     private func place(_ g: TabGroup, _ app: NSRunningApplication, previous: Int, attempts: Int, activate: Bool) {
@@ -1474,6 +1700,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     private func hideOthers(_ g: TabGroup, except bid: String, focus app: NSRunningApplication?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             for other in g.members where other != bid {
+                self.whenCovered.removeValue(forKey: other)?()     // close its window / quit it, now that it's covered
                 if let a = Apps.running(other), !a.isHidden { a.hide() }
             }
             if let app, !app.isActive {
@@ -1483,6 +1710,46 @@ final class Huddle: NSObject, NSMenuDelegate {
             }
             self.refreshAll()
         }
+    }
+
+    // MARK: Tab buttons (quit, close window)
+
+    /// Things to do to an app once a tab switch has put another app in front of it, so its window
+    /// never vanishes with nothing in its place. Keyed by bundle ID; run by hideOthers.
+    private var whenCovered: [String: () -> Void] = [:]
+
+    /// Runs `action` on a tab's app. If it's the tab you're on, the nearest tab is shown first.
+    private func whenSwitchedAway(from bid: String, in g: TabGroup, _ action: @escaping () -> Void) {
+        guard g.activeBid == bid, let i = g.members.firstIndex(of: bid), let next = nearestTab(g, to: i) else {
+            action()
+            return
+        }
+        whenCovered[bid] = action
+        switchTo(g, next, activate: true)
+        // If the switch never completes (the other app never shows a window), do it anyway.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.whenCovered.removeValue(forKey: bid)?() }
+    }
+
+    /// Closes the tab's window, like its red button. The app keeps running and the tab dims
+    /// (click it to reopen the window).
+    func closeWindow(_ bid: String, in g: TabGroup) {
+        guard let app = Apps.running(bid) else { return }
+        let pid = app.processIdentifier
+        // The window this tab shows; otherwise the app's main window. Never a small panel.
+        var w = g.windows[bid].flatMap { AX.frame($0) != nil ? $0 : nil }
+        if w == nil, let any = AX.mainWindow(pid: pid) ?? AX.anyWindow(pid: pid), let f = AX.frame(any),
+           f.width >= 400, f.height >= 300 { w = any }
+        guard let w, AX.element(w, kAXCloseButtonAttribute) != nil else { NSSound.beep(); return }
+        whenSwitchedAway(from: bid, in: g) {
+            AX.close(w)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.updateWindowless() }   // dim the tab
+        }
+    }
+
+    /// Quits the tab's app (like ⌘Q). It stays in the group as a dimmed tab; click it to open it again.
+    func quit(_ bid: String, in g: TabGroup) {
+        guard let app = Apps.running(bid) else { return }
+        whenSwitchedAway(from: bid, in: g) { app.terminate() }
     }
 
     func cycle(_ step: Int) {
@@ -1499,7 +1766,9 @@ final class Huddle: NSObject, NSMenuDelegate {
               let bid = app.bundleIdentifier, bid != me else { return }
         if let g = group(containing: bid), let i = g.members.firstIndex(of: bid) {
             let switching = Date() < suppressUntil
-            if switching, let t = switchTarget, t != bid, g.members.contains(t) {
+            if g.opening == bid {
+                // Being opened for its tab: waitForWindow switches to it once its window exists.
+            } else if switching, let t = switchTarget, t != bid, g.members.contains(t) {
                 // Side effect of hiding the old tab; ignore.
             } else if i != g.active {
                 // ⌘Tab / Dock click on another app in the group → switch to its tab.
@@ -1527,7 +1796,8 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     private func tuckIn(_ g: TabGroup, _ app: NSRunningApplication, attempts: Int) {
         guard let bid = app.bundleIdentifier, !app.isTerminated, groups.contains(where: { $0 === g }),
-              g.activeBid != bid, !app.isActive else { return }   // if it came forward, it's the active tab now
+              g.activeBid != bid, g.opening != bid,     // being opened for its tab: waitForWindow handles it
+              !app.isActive else { return }   // if it came forward, it's the active tab now
         if let w = AX.mainWindow(pid: app.processIdentifier) {
             if let f = g.frame { AX.setFrame(w, f) }
             if Apps.running(g.activeBid) != nil { app.hide() }
@@ -1712,7 +1982,12 @@ final class Huddle: NSObject, NSMenuDelegate {
         })
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
         m.addItem(.separator())
-        m.addItem(ActionItem("Remove \(Apps.name(bid)) from Group") { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } })
+        let name = Apps.name(bid), running = Apps.running(bid) != nil
+        if running && !g.windowless.contains(bid) {
+            m.addItem(ActionItem("Close \(name) Window") { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } })
+        }
+        if running { m.addItem(ActionItem("Quit \(name)") { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } }) }
+        m.addItem(ActionItem("Remove \(name) from Group") { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } })
         m.addItem(ActionItem("Ungroup All") { [weak g] in if let g { Huddle.shared.dissolve(g) } })
         m.addItem(.separator())
         m.addItem(submenuItem("Add App", addMenu(g)))
