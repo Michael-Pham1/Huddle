@@ -30,13 +30,13 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - Red unread badges are copied from each app's Dock icon.
 - When tabs get narrow they shrink to icons; hover one to see its name.
 - Hidden apps' windows are kept at the group's size in the background, so switching tabs is just show/hide.
-- If you close a tab's window, the group switches to the nearest app (like closing a browser tab) and the closed tab dims: click it to reopen the window.
+- If you close a tab's window (⌘W, its red button, or **×** on the tab), the group switches to the nearest app right away (like closing a browser tab) and the closed tab dims: click it to reopen the window. **×** is the smoothest: it shows the next tab first and closes the window behind it. With ⌘W or the red button the window is already gone, so you may see what's behind it for a moment.
 - Clicking the tab of an app that isn't open opens it in the background. The tab shows a spinner,
   and the group switches to it once its window is ready.
 - Apps stay in their group after they quit. When one opens again in the background (e.g. at login), Huddle tucks it into its group instead of leaving it loose.
 - The bar hides while you drag or resize the window, then fades back in when you let go.
 - Windows can't be pushed up into the tab bar's space. Huddle keeps them just below it.
-- To save battery, the per-frame tracking only runs while a mouse button is held.
+- To save battery, Huddle mostly reacts to macOS notifications (apps activating, hiding or quitting, Space changes, the window moving or closing) and only checks in 5×/s as a safety net. The per-frame tracking only runs while a mouse button is held, and Auto-Hide adds a 20×/s pointer check only while it's on. Badges are read from the grouped apps' Dock icons only.
 - ⌘J/⌘K are only captured while a grouped app is frontmost. In Slack and Discord this overrides their own ⌘K.
 - Quitting Huddle unhides every grouped app so nothing stays hidden.
 
