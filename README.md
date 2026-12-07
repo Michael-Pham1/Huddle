@@ -12,20 +12,28 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 
 ## Using it
 
-- **Make a group:** click a window (e.g. Messages), then menu bar icon → *Group Messages With* → pick an app. You'll be asked to name the group (or skip).
-- **Add apps:** click **+** on the tab bar, or right-click a tab → *Add App*.
+- **Make a group:** menu bar icon → *New Group…*. Tick the apps (the app you were using is pre-ticked), type a name, *Create Group*. *Add Other App…* lets you include apps that aren't open yet.
+- **Add apps:** drag any window onto a group's tab bar (it lights up: "Add Slack to this group"), click **+** on the bar, or menu bar icon → *Add <App> to*.
 - **Switch tabs:** click a tab, or press **⌘J** (previous) / **⌘K** (next) while a grouped app is in front.
-- **Remove an app:** hover a tab and click its **×**, or right-click → *Remove*.
-- **Name or rename a group:** click the group name on the tab bar, right-click a tab, or use the menu bar icon.
+- **Reorder tabs:** drag a tab left or right.
+- **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **×**, or right-click → *Remove*.
+- **Edit a group:** right-click a tab → *Edit Group…* (apps and name in one window), or click the group name on the bar to rename it.
 - **Ungroup:** right-click a tab → *Ungroup All*, or use the menu bar icon.
+- **Tab bar style:** menu bar icon → *Tab Bar* → *Standard* / *Compact*, and *Auto-Hide* (the bar floats over the window and only appears when the pointer touches its top edge). *Animate Tab Switching* turns the sliding highlight on or off.
 - **Open at Login:** toggle it in the menu bar menu.
 
 ## Behavior notes
 
-- The tab bar lives on the same Space as its group's window, and is hidden from Mission Control.
+- The tab bar uses the native Liquid Glass style on macOS 26 (a blur on older versions), lives on the same Space as its group's window, and is hidden from Mission Control.
 - It extends slightly behind the window to fill in the window's rounded top corners.
-- It hides while you drag or resize the window, then fades back in when you let go.
+- Red unread badges are copied from each app's Dock icon.
+- When tabs get narrow they shrink to icons; hover one to see its name.
+- Hidden apps' windows are kept at the group's size in the background, so switching tabs is just show/hide.
+- If you close a tab's window, the group switches to the nearest app (like closing a browser tab) and the closed tab dims: click it to reopen the window.
+- Apps stay in their group after they quit. When one opens again in the background (e.g. at login), Huddle tucks it into its group instead of leaving it loose.
+- The bar hides while you drag or resize the window, then fades back in when you let go.
 - Windows can't be pushed up into the tab bar's space. Huddle keeps them just below it.
+- To save battery, the per-frame tracking only runs while a mouse button is held.
 - ⌘J/⌘K are only captured while a grouped app is frontmost. In Slack and Discord this overrides their own ⌘K.
 - Quitting Huddle unhides every grouped app so nothing stays hidden.
 
