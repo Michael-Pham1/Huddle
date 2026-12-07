@@ -381,8 +381,13 @@ final class TabView: NSView, NSViewToolTipOwner {
     private let title: String
     private let baseTooltip: String?
     private let dimmed: Bool
-    // The label makes room for the buttons only while hovering, so tabs show more of the name otherwise.
-    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true; needsLayout = true } } }
+    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+    /// The hover buttons appear only after the pointer has rested on the tab this long, so passing over
+    /// a tab can't quit, remove or close anything by accident.
+    private static let buttonDelay: TimeInterval = 0.75
+    private var buttonTimer: Timer?
+    // The label makes room for the buttons only while they show, so tabs show more of the name otherwise.
+    private var buttonsShown = false { didSet { if buttonsShown != oldValue { needsDisplay = true; needsLayout = true } } }
     private var hoveredButton: Int? { didSet { if hoveredButton != oldValue { needsDisplay = true } } }
     private let label = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
@@ -396,16 +401,15 @@ final class TabView: NSView, NSViewToolTipOwner {
             .withSymbolConfiguration(.init(pointSize: 8, weight: .bold))
     }
     private static let quitImage = symbol("power", "Quit")
-    private static let removeImage = symbol("minus", "Remove from group")
     private static let closeImage = symbol("xmark", "Close window")
-    /// Left to right: quit, remove from group, close window. The × stays rightmost like a browser
-    /// tab's, and quit sits farthest from it.
+    private static let removeImage = symbol("chevron.compact.up", "Remove from group")   // a wide ^: lift it out
+    /// Left to right (the owner's order): quit, close window, remove from group.
     private var buttons: [HoverButton] {
         guard kind == .app, !iconOnly else { return [] }
         var b: [HoverButton] = []
         if let onQuit { b.append(HoverButton(image: Self.quitImage, tip: "Quit \(title)", action: onQuit)) }
-        if let onRemove { b.append(HoverButton(image: Self.removeImage, tip: "Remove \(title) from group", action: onRemove)) }
         if let onCloseWindow { b.append(HoverButton(image: Self.closeImage, tip: "Close \(title) window", action: onCloseWindow)) }
+        if let onRemove { b.append(HoverButton(image: Self.removeImage, tip: "Remove \(title) from group", action: onRemove)) }
         return b
     }
     private func buttonRect(_ i: Int, of n: Int) -> NSRect {
@@ -488,7 +492,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             iconView.frame = NSRect(x: 10, y: (h - s) / 2, width: s, height: s)
             let x = 10 + s + 6
             let n = buttons.count
-            let reserve: CGFloat = hovering && n > 0 ? CGFloat(n) * 18 + 6 : 8
+            let reserve: CGFloat = buttonsShown && n > 0 ? CGFloat(n) * 18 + 6 : 8
             label.frame = NSRect(x: x, y: (h - lh) / 2, width: max(0, bounds.width - x - reserve), height: lh)
         }
         spinner?.frame = iconView.frame
@@ -505,7 +509,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         }
-        guard hovering else { return }
+        guard buttonsShown else { return }
         let b = buttons
         for (i, button) in b.enumerated() {
             guard let symbol = button.image else { continue }
@@ -522,11 +526,11 @@ final class TabView: NSView, NSViewToolTipOwner {
         }
     }
 
-    /// One tooltip per hover button, plus the tab's own tooltip on the rest of it.
+    /// One tooltip per hover button (while they show), plus the tab's own tooltip on the rest of it.
     private func updateToolTips() {
         removeAllToolTips()
         tips = [:]
-        let b = buttons
+        let b = buttonsShown ? buttons : []
         var rest = bounds
         if !b.isEmpty {
             rest.size.width = max(0, buttonRect(0, of: b.count).minX - 2)
@@ -543,9 +547,33 @@ final class TabView: NSView, NSViewToolTipOwner {
     // Clicks on the label, icon or badge count as clicks on the tab, so this view decides.
     override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
-    override func mouseEntered(with event: NSEvent) { hovering = true; hoveredButton = button(at: event.locationInWindow) }
-    override func mouseMoved(with event: NSEvent) { hovering = true; hoveredButton = button(at: event.locationInWindow) }
-    override func mouseExited(with event: NSEvent) { hovering = false; hoveredButton = nil }
+    override func mouseEntered(with event: NSEvent) { hoverBegan() }
+    override func mouseMoved(with event: NSEvent) {
+        hoverBegan()
+        hoveredButton = buttonsShown ? button(at: event.locationInWindow) : nil
+    }
+    override func mouseExited(with event: NSEvent) { hoverEnded() }
+
+    private func hoverBegan() {
+        hovering = true
+        guard !buttonsShown, buttonTimer == nil, !buttons.isEmpty else { return }
+        let t = Timer(timeInterval: Self.buttonDelay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.buttonTimer = nil
+            guard self.hovering, let w = self.window else { return }
+            self.buttonsShown = true
+            self.hoveredButton = self.button(at: w.mouseLocationOutsideOfEventStream)
+        }
+        RunLoop.main.add(t, forMode: .common)
+        buttonTimer = t
+    }
+    private func hoverEnded() {
+        buttonTimer?.invalidate()
+        buttonTimer = nil
+        hovering = false
+        buttonsShown = false
+        hoveredButton = nil
+    }
 
     /// Click, click a hover button, or drag (to reorder / drag off the bar).
     override func mouseDown(with event: NSEvent) {
@@ -553,8 +581,8 @@ final class TabView: NSView, NSViewToolTipOwner {
         if event.modifierFlags.contains(.control) { rightMouseDown(with: event); return }
         guard let window else { return }
         let start = event.locationInWindow
-        // Buttons only count while they're showing (the pointer has been seen over the tab).
-        let startButton = hovering ? button(at: start) : nil
+        // Buttons only count once they're showing (after the hover delay).
+        let startButton = buttonsShown ? button(at: start) : nil
         var last = start
         var dragging = false
         tracking: while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
@@ -562,7 +590,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             guard e.type == .leftMouseDragged else { break tracking }
             if !dragging, onDragBegan != nil, startButton == nil, hypot(last.x - start.x, last.y - start.y) > 4 {
                 dragging = true
-                hovering = false
+                hoverEnded()
                 onDragBegan?(self, start)
             }
             if dragging { onDragMoved?(self, last) }

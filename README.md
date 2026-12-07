@@ -16,8 +16,8 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - **Add apps:** drag any window onto a group's tab bar (it lights up: "Add Slack to this group"), click **+** on the bar, or menu bar icon → *Add <App> to*.
 - **Switch tabs:** click a tab, or press **⌘J** (previous) / **⌘K** (next) while a grouped app is in front.
 - **Reorder tabs:** drag a tab left or right.
-- **Tab buttons:** hover a tab to show **⏻** (quit the app), **−** (remove it from the group) and **×** (close its window). Each button has a tooltip, and the same actions are in the tab's right-click menu. Closing or quitting the tab you're on shows the nearest tab first.
-- **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **−**, or right-click → *Remove*.
+- **Tab buttons:** rest the pointer on a tab for a moment (0.75 s) to show **⏻** (quit the app), **×** (close its window) and **^** (remove it from the group). The delay keeps you from hitting them by accident. Each button has a tooltip, and the same actions are in the tab's right-click menu. Closing or quitting the tab you're on shows the nearest tab first.
+- **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **^**, or right-click → *Remove*.
 - **Edit a group:** right-click a tab → *Edit Group…* (apps and name in one window), or click the group name on the bar to rename it.
 - **Ungroup:** right-click a tab → *Ungroup All*, or use the menu bar icon.
 - **Tab bar style:** menu bar icon → *Tab Bar* → *Standard* / *Compact*, and *Auto-Hide* (the bar floats over the window and only appears when the pointer touches its top edge). *Animate Tab Switching* turns the sliding highlight on or off.
