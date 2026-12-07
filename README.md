@@ -17,6 +17,8 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - **Switch tabs:** click a tab, or press **⌘J** (previous) / **⌘K** (next) while a grouped app is in front.
 - **Reorder tabs:** drag a tab left or right.
 - **Tab buttons:** rest the pointer on a tab for a moment (0.75 s) to show **⏻** (quit the app), **×** (close its window) and **^** (remove it from the group). The delay keeps you from hitting them by accident. Each button has a tooltip, and the same actions are in the tab's right-click menu. Closing or quitting the tab you're on shows the nearest tab first.
+- **Split view:** show two tabs side by side, e.g. Calendar next to Canary Mail. Right-click a tab → *Split View with <the tab you're on>* (or, on the tab you're on, *Split View with ▸* and pick an app), or **⌥-click** a tab. The pair acts as one tab: clicking either tab shows both, and clicking the other side's window or tab only moves the focus. ⌘J/⌘K step through the two sides like any other tabs. Right-click either tab → *Swap Sides* or *Unsplit*. A group has at most one pair. ⌥-clicking another tab while a pair shows replaces the side you're not focused on.
+- **Resize or move a pair:** drag the edge between the two windows to move the divider, or drag either window's outer edges or title bar. The bar hides while you drag. When you let go, the other window snaps to fit and the bar comes back. Keyboard tiling and apps resizing themselves are handled the same way.
 - **Remove an app:** drag its tab off the bar (up or down) and let go, hover it and click **^**, or right-click → *Remove*.
 - **Edit a group:** right-click a tab → *Edit Group…* (apps and name in one window), or click the group name on the bar to rename it.
 - **Ungroup:** right-click a tab → *Ungroup All*, or use the menu bar icon.
@@ -35,6 +37,8 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
   and the group switches to it once its window is ready.
 - Apps stay in their group after they quit. When one opens again in the background (e.g. at login), Huddle tucks it into its group instead of leaving it loose.
 - The bar hides while you drag or resize the window, then fades back in when you let go.
+- **Split view and app sizes:** Huddle learns how narrow each app lets its window get, and never squeezes a side below that (or below 200 pt). Two apps that don't fit side by side in the group's width can't be split: the menu item is greyed out with the reason.
+- **When a side of a split closes or quits,** the other side fills the group's frame on its own. The pair comes back when you reopen the closed side's window (click its dimmed tab). Removing a side from the group, minimizing it, or dragging its tab away from its partner ends the split. ⌘H on either side hides both.
 - Windows can't be pushed up into the tab bar's space. Huddle keeps them just below it.
 - To save battery, Huddle mostly reacts to macOS notifications (apps activating, hiding or quitting, Space changes, the window moving or closing) and only checks in 5×/s as a safety net. The per-frame tracking only runs while a mouse button is held, and Auto-Hide adds a 20×/s pointer check only while it's on. Badges are read from the grouped apps' Dock icons only.
 - ⌘J/⌘K are only captured while a grouped app is frontmost. In Slack and Discord this overrides their own ⌘K.
@@ -43,6 +47,7 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 ## Limits
 
 - Tabs are per app: all of an app's windows hide or show together.
+- A split shows as two windows in Mission Control.
 - If you switch to a tab whose window is on another Space, Huddle first moves that app's windows
   to the group's Space, so you stay where you are. All of the app's windows move, since tabs are
   per app. After a ⌘Tab, macOS has already taken you to the app's Space, so the group follows you there.

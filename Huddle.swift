@@ -41,8 +41,25 @@ enum Prefs {
     }
 }
 
-/// Height of the tab strip.
-var barHeight: CGFloat { Prefs.style == .compact ? 24 : 30 }
+/// The narrowest each app lets its window get, learned per bundle ID (split view never squeezes a
+/// side below it). Saved in UserDefaults `minWidths`.
+enum MinWidths {
+    private static var all: [String: Double] {
+        get { UserDefaults.standard.dictionary(forKey: "minWidths") as? [String: Double] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "minWidths") }
+    }
+    /// 0 when not known yet.
+    static func of(_ bid: String) -> CGFloat { CGFloat(all[bid] ?? 0) }
+    static func set(_ bid: String, _ w: CGFloat) {
+        guard abs(of(bid) - w) >= 1 else { return }
+        all[bid] = Double(w.rounded())
+    }
+}
+
+/// Height of the tab strip. Tabs are 6 pt shorter (30 pt standard, 23 compact), tall enough to hit easily.
+var barHeight: CGFloat { Prefs.style == .compact ? 29 : 36 }
+/// Tabs (and their highlight) are rectangles with rounded corners.
+var tabRadius: CGFloat { Prefs.style == .compact ? 6 : 8 }
 /// Space kept free above each group window for the tab strip (none when it auto-hides over the window).
 var reservedSpace: CGFloat { Prefs.autoHide ? 0 : barHeight }
 /// How far the bar extends down *behind* the app window, filling in its rounded top corners.
@@ -335,6 +352,7 @@ final class FillView: NSView {
     var color: NSColor = .clear { didSet { needsDisplay = true } }
     var borderColor: NSColor? { didSet { needsDisplay = true } }
     var radius: CGFloat = 6 { didSet { needsDisplay = true } }
+    var borderWidth: CGFloat = 1.5 { didSet { needsDisplay = true } }
     override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true }
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }   // decoration only; clicks go to what's under it
@@ -343,7 +361,7 @@ final class FillView: NSView {
         layer?.backgroundColor = color.cgColor
         layer?.cornerRadius = radius
         layer?.borderColor = borderColor?.cgColor
-        layer?.borderWidth = borderColor == nil ? 0 : 1.5
+        layer?.borderWidth = borderColor == nil ? 0 : borderWidth
     }
 }
 
@@ -395,6 +413,7 @@ final class TabView: NSView, NSViewToolTipOwner {
     let kind: Kind
     let bid: String?
     var onClick: (() -> Void)?
+    var onOptionClick: (() -> Void)?       // ⌥-click: split view
     // Hover buttons on an app tab (quit and close window only show when `state` allows them).
     var onQuit: (() -> Void)?
     var onRemove: (() -> Void)?
@@ -404,7 +423,9 @@ final class TabView: NSView, NSViewToolTipOwner {
     var onDragMoved: ((TabView, NSPoint) -> Void)?
     var onDragEnded: ((TabView, NSPoint) -> Void)?
 
-    var active = false { didSet { if active != oldValue { styleLabel() } } }
+    var active = false { didSet { if active != oldValue { styleLabel(); needsDisplay = true } } }
+    /// The other side of the split that's showing: on screen, but not the focused app.
+    var shown = false { didSet { if shown != oldValue { styleLabel(); needsDisplay = true } } }
     var iconOnly = false {
         didSet {
             guard iconOnly != oldValue else { return }
@@ -521,7 +542,7 @@ final class TabView: NSView, NSViewToolTipOwner {
         switch kind {
         case .app:
             label.font = .systemFont(ofSize: size, weight: active ? .semibold : .regular)
-            label.textColor = state.dimmed ? .tertiaryLabelColor : (active ? .labelColor : .secondaryLabelColor)
+            label.textColor = state.dimmed ? .tertiaryLabelColor : (active || shown ? .labelColor : .secondaryLabelColor)
         case .name:
             label.font = .systemFont(ofSize: size, weight: .bold)
             label.textColor = .labelColor
@@ -560,9 +581,9 @@ final class TabView: NSView, NSViewToolTipOwner {
 
     override func draw(_ dirtyRect: NSRect) {
         // The active tab's fill is the bar's sliding highlight; tabs only draw a hover fill.
-        if hovering && !active {
+        if hovering && !active && !shown {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
         }
         guard buttonsShown else { return }
         let b = buttons
@@ -652,7 +673,9 @@ final class TabView: NSView, NSViewToolTipOwner {
         }
         if dragging { onDragEnded?(self, last) }
         else if let i = startButton { let b = buttons; if button(at: last) == i, b.indices.contains(i) { b[i].action() } }
-        else if bounds.contains(convert(last, from: nil)) { onClick?() }
+        else if bounds.contains(convert(last, from: nil)) {
+            if event.modifierFlags.contains(.option), let o = onOptionClick { o() } else { onClick?() }
+        }
     }
     override func rightMouseDown(with event: NSEvent) {
         NSApp.preventWindowOrdering()
@@ -670,9 +693,12 @@ final class TabBar: NSPanel {
 
     private var layoutKey = ""
     private var activeBid: String?
+    private var pair: [String] = []          // the group's split (left, right), if any
+    private var pairLive = false             // both sides are on screen
     private let background: NSView
     private let container = BarContent()
     private let highlight = FillView()
+    private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
     private var nameView: TabView?
     private var tabViews: [TabView] = []
     private var plusView: TabView?
@@ -711,7 +737,14 @@ final class TabBar: NSPanel {
         collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
         contentView = background
         container.autoresizingMask = [.width, .height]
-        highlight.color = NSColor.labelColor.withAlphaComponent(0.14)
+        // The current tab: a clearly lighter fill with a faint edge, so it stands out from the others.
+        highlight.color = NSColor.labelColor.withAlphaComponent(0.24)
+        highlight.borderColor = NSColor.labelColor.withAlphaComponent(0.18)
+        highlight.borderWidth = 1
+        pairOutline.borderColor = NSColor.labelColor.withAlphaComponent(0.2)
+        pairOutline.borderWidth = 1
+        pairOutline.isHidden = true
+        container.addSubview(pairOutline)
         container.addSubview(highlight)
     }
     override var canBecomeKey: Bool { false }
@@ -744,14 +777,18 @@ final class TabBar: NSPanel {
         guard draggingTab == nil else { return }      // don't rebuild under a tab being dragged
         // Rebuild only when the tabs themselves change. Everything else (running, closed window,
         // opening, badge) updates the tabs in place, so a hover or click in progress isn't lost.
-        let key = Prefs.style.rawValue + "|" + (g.title ?? "") + "|" + g.members.joined(separator: ",")
+        let split = g.split.map { $0.left + "+" + $0.right } ?? ""
+        let key = Prefs.style.rawValue + "|" + (g.title ?? "") + "|" + g.members.joined(separator: ",") + "|" + split
         if key != layoutKey {
             layoutKey = key
             rebuild(g)
             return
         }
         for t in tabViews { if let bid = t.bid { t.apply(Self.state(of: bid, in: g)) } }
-        if g.activeBid != activeBid { setActive(g.activeBid, animated: true) }
+        if g.activeBid != activeBid || g.isSplitShowing != pairLive {
+            pairLive = g.isSplitShowing
+            setActive(g.activeBid, animated: true)
+        }
     }
 
     private static func state(of bid: String, in g: TabGroup) -> TabView.State {
@@ -772,6 +809,7 @@ final class TabBar: NSPanel {
         plusView?.removeFromSuperview()
         tabViews = []
         nameView = nil
+        pair = g.split.map { [$0.left, $0.right] } ?? []
 
         if let title = g.title {
             let n = TabView(kind: .name, state: .init(title: title, tooltip: "Click to rename this group"))
@@ -782,11 +820,11 @@ final class TabBar: NSPanel {
         }
         for bid in g.members {
             let t = TabView(kind: .app, bid: bid, icon: Apps.icon(bid), state: Self.state(of: bid, in: g))
-            t.active = bid == g.activeBid
             t.onClick = { [weak g] in
                 guard let g, let i = g.members.firstIndex(of: bid) else { return }
                 Huddle.shared.switchTo(g, i, activate: true)
             }
+            t.onOptionClick = { [weak g] in if let g { Huddle.shared.optionClick(bid, in: g) } }
             t.onRemove = { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } }
             t.onQuit = { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } }
             t.onCloseWindow = { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } }
@@ -810,31 +848,54 @@ final class TabBar: NSPanel {
         }
         container.addSubview(plus)
         plusView = plus
-        activeBid = g.activeBid
+        pairLive = g.isSplitShowing
         layoutTabs()
+        setActive(g.activeBid, animated: false)
     }
 
     private func setActive(_ bid: String?, animated: Bool) {
         activeBid = bid
-        tabViews.forEach { $0.active = $0.bid == bid }
+        let pairShowing = pairLive
+        for t in tabViews {
+            t.active = t.bid == bid
+            t.shown = pairShowing && t.bid != bid && t.bid.map(pair.contains) == true
+        }
         placeHighlight(animated: animated)
     }
 
-    /// The active-tab highlight is one view that glides between tabs.
+    /// The frame spanning a split's two tabs (they're always next to each other).
+    private func pairRect() -> NSRect? {
+        let idx = tabViews.indices.filter { tabViews[$0].bid.map(pair.contains) == true }
+        guard idx.count == 2 else { return nil }
+        return slotFrame(idx[0]).union(slotFrame(idx[1]))
+    }
+
+    /// The active-tab highlight is one view that glides between tabs. When the active tab is a side of
+    /// the split, it stretches over both of the split's tabs, so they read as one joined capsule.
     private func placeHighlight(animated: Bool) {
-        guard let t = tabViews.first(where: { $0.bid == activeBid }) else { highlight.isHidden = true; return }
+        let joined = pairRect()
+        let pairShowing = pairLive
+        if let joined, !pairShowing {
+            pairOutline.frame = joined
+            pairOutline.radius = tabRadius
+            pairOutline.isHidden = false
+        } else {
+            pairOutline.isHidden = true
+        }
+        guard let i = tabViews.firstIndex(where: { $0.bid == activeBid }) else { highlight.isHidden = true; return }
+        let target = pairShowing ? (joined ?? slotFrame(i)) : slotFrame(i)
         let wasHidden = highlight.isHidden || highlight.frame.isEmpty
         highlight.isHidden = false
-        highlight.radius = t.frame.height / 2
+        highlight.radius = tabRadius
         if animated && !wasHidden && Prefs.animateTabs {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.22
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 ctx.allowsImplicitAnimation = true
-                highlight.animator().frame = t.frame
+                highlight.animator().frame = target
             }
         } else {
-            highlight.frame = t.frame
+            highlight.frame = target
         }
     }
 
@@ -847,11 +908,11 @@ final class TabBar: NSPanel {
         container.frame = background.bounds
         let h = barHeight - 6
         let y = container.bounds.height - barHeight + 3
-        let pad: CGFloat = 5, plusW = barHeight - 2
+        let pad: CGFloat = 5, plusW = barHeight - 8
         let n = CGFloat(max(1, tabViews.count))
         func width(nameW: CGFloat) -> CGFloat {
             let start = pad + (nameView == nil ? 0 : nameW + 8)
-            return min(220, (container.bounds.width - start - plusW - pad - gap * n) / n)
+            return min(160, (container.bounds.width - start - plusW - pad - gap * n) / n)
         }
         var nameW = min(180, nameView?.fittingWidth ?? 0)
         var w = width(nameW: nameW)
@@ -893,6 +954,7 @@ final class TabBar: NSPanel {
         dragTo = dragFrom
         dragOff = false
         dragOffsetX = q.x - t.frame.minX
+        pairOutline.isHidden = true      // the tabs come apart while dragging; placed again after
         t.removeFromSuperview()
         container.addSubview(t)          // draw above the other tabs
     }
@@ -937,8 +999,8 @@ final class TabBar: NSPanel {
                 ctx.duration = 0.15
                 ctx.allowsImplicitAnimation = true
                 t.animator().frame = slotFrame(dragFrom)
-                if t.bid == activeBid { highlight.animator().frame = slotFrame(dragFrom) }
             }
+            placeHighlight(animated: true)
         }
     }
 
@@ -964,7 +1026,7 @@ final class TabBar: NSPanel {
             }
             guard let o = dropOverlay else { return }
             o.frame = dropRect()
-            o.radius = o.frame.height / 2
+            o.radius = tabRadius
             if let l = o.subviews.first as? NSTextField {
                 l.stringValue = "Add \(appName) to this group"
                 let lh = l.intrinsicContentSize.height
@@ -1029,17 +1091,19 @@ final class TabGroup {
     var placingUntil = Date.distantPast   // still waiting for a launching/reopening app's window
     var syncedFrame: CGRect?       // frame the hidden members were last resized to
     var lastFrameFix = Date.distantPast
-    var observer: AXObserver?
-    var observedWindow: AXUIElement?
-    var observedBid: String?
+    var watches: [String: WindowWatch] = [:]   // per on-screen member: its window's move/resize/close notifications
+    var reconcileWork: DispatchWorkItem?       // a pending re-fit of the split's two windows (see Huddle.reconcile)
     var activeWID: CGWindowID?
+    var shownWIDs: [CGWindowID] = []   // the windows on screen: the active one, plus the split's other side
     var dragging = false           // bar is hidden while the window is dragged/resized
-    var dragStart: CGRect?         // window frame when the mouse went down
+    var dragStart: [CGRect]?       // the on-screen windows' frames when the mouse went down
     var revealed = false           // auto-hide: bar currently shown
     var lastHover = Date.distantPast
     var revealUntil = Date.distantPast
     var liveUntil = Date.distantPast   // position the bar from the live (window server) frame until then
     var opening: String?           // app being opened for this group; shown once its window exists
+    var split: Split?              // two tabs shown side by side (at most one pair per group)
+    var openFocus: String?         // the tab to focus once `opening` has a window (for a split, maybe the other side)
     let bar = TabBar()
 
     init(id: UUID = UUID(), members: [String], active: Int = 0, frame: CGRect? = nil) {
@@ -1051,12 +1115,93 @@ final class TabGroup {
     var activeBid: String? { members.indices.contains(active) ? members[active] : nil }
     var name: String { title ?? members.map(Apps.name).joined(separator: " + ") }
 
+    /// A member that can be on screen: open, with a window, and not still opening.
+    func available(_ bid: String) -> Bool { opening != bid && !windowless.contains(bid) && Apps.running(bid) != nil }
+    /// Both sides of the split can show. While one side's window is closed (or its app quit), the split
+    /// waits: the other side shows alone at full size, and reopening the closed side brings the pair back.
+    var splitUsable: Bool { split.map { available($0.left) && available($0.right) } ?? false }
+    /// The focused tab is a side of the split, and both sides are on screen.
+    var isSplitShowing: Bool { split?.contains(activeBid) == true && splitUsable }
+    var pairShown = false          // whether the windows were last laid out as a pair (see refresh)
+    /// The members on screen: both sides of a showing split, or just the active tab.
+    var shownMembers: [String] {
+        if isSplitShowing, let s = split { return [s.left, s.right] }
+        return activeBid.map { [$0] } ?? []
+    }
+    func partner(of bid: String) -> String? { split?.partner(of: bid) }
+
+    /// Where a member's window goes: the whole group frame, or its half of it for a side of the split.
+    func slot(_ bid: String) -> CGRect? {
+        guard let f = frame else { return nil }
+        guard let s = split, s.contains(bid), splitUsable else { return f }
+        let leftW = (f.width * s.ratio).rounded()
+        return bid == s.left
+            ? CGRect(x: f.minX, y: f.minY, width: leftW, height: f.height)
+            : CGRect(x: f.minX + leftW, y: f.minY, width: f.width - leftW, height: f.height)
+    }
+
+    /// Drops the split if a side left the group, and keeps the two tabs next to each other, left first.
+    func validateSplit() {
+        guard let s = split else { return }
+        guard s.left != s.right, members.contains(s.left), let ri = members.firstIndex(of: s.right) else { split = nil; return }
+        guard members.firstIndex(of: s.left)! + 1 != ri else { return }
+        let focused = activeBid
+        members.remove(at: ri)
+        members.insert(s.right, at: members.firstIndex(of: s.left)! + 1)
+        if let focused, let i = members.firstIndex(of: focused) { active = i }
+    }
+
     func stopObserving() {
+        watches.values.forEach { $0.stop() }
+        watches = [:]
+    }
+}
+
+/// Notifications for one on-screen window of a group: the active tab's, or a side of the split. Each
+/// side has its own, so a notification always says which app's window it was about.
+final class WindowWatch {
+    weak var group: TabGroup?
+    let bid: String
+    let window: AXUIElement
+    private(set) var observer: AXObserver?
+
+    init?(_ g: TabGroup, bid: String, window: AXUIElement, pid: pid_t) {
+        group = g
+        self.bid = bid
+        self.window = window
+        var obs: AXObserver?
+        let created = AXObserverCreate(pid, { _, _, note, refcon in
+            guard let refcon else { return }
+            let watch = Unmanaged<WindowWatch>.fromOpaque(refcon).takeUnretainedValue()
+            guard let g = watch.group, g.watches[watch.bid] === watch else { return }
+            switch note as String {
+            case kAXUIElementDestroyedNotification: Huddle.shared.windowGone(g, watch, minimized: false)
+            case kAXWindowMiniaturizedNotification: Huddle.shared.windowGone(g, watch, minimized: true)
+            default: Huddle.shared.windowChanged(g, watch.bid)
+            }
+        }, &obs)
+        guard created == .success, let obs else { return nil }
+        observer = obs
+        let ref = Unmanaged.passUnretained(self).toOpaque()
+        for n in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
+            AXObserverAddNotification(obs, window, n as CFString, ref)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+    }
+
+    func stop() {
         if let o = observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .commonModes) }
         observer = nil
-        observedWindow = nil
-        observedBid = nil
     }
+}
+
+/// Two tabs of a group shown side by side. They act as one tab: clicking either shows both.
+struct Split: Equatable {
+    var left: String
+    var right: String
+    var ratio: CGFloat             // the left side's share of the group's width
+    func contains(_ bid: String?) -> Bool { bid == left || bid == right }
+    func partner(of bid: String) -> String? { bid == left ? right : bid == right ? left : nil }
 }
 
 struct SavedGroup: Codable {
@@ -1065,6 +1210,9 @@ struct SavedGroup: Codable {
     var members: [String]
     var active: Int
     var frame: CGRect?
+    // Optional, so groups saved before split view still load (and older builds ignore these).
+    var split: [String]?           // [left, right]
+    var ratio: Double?
 }
 
 // MARK: - New Group / Edit Group window
@@ -1264,6 +1412,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     private let me = Bundle.main.bundleIdentifier ?? ""
     private var suppressUntil = Date.distantPast
     private var switchTarget: String?
+    private var lastFront: String?          // the app that was frontmost before the latest activation
     private var trusted = false
     private var tick = 0
     private var displayLink: CADisplayLink?
@@ -1282,7 +1431,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         nc.addObserver(self, selector: #selector(appLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
-        nc.addObserver(self, selector: #selector(refreshAll), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(appHidden(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(refreshAll), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -1393,66 +1542,155 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     // MARK: Live window tracking
 
-    /// Subscribes to the group's active window: moved or resized (keep the bar on it), and closed or
-    /// minimized (react now instead of on the next refresh).
-    private func observe(_ g: TabGroup, _ w: AXUIElement, bid: String, pid: pid_t) {
-        if let o = g.observedWindow, CFEqual(o, w) { return }
-        g.stopObserving()
-        var obs: AXObserver?
-        let created = AXObserverCreate(pid, { _, _, note, refcon in
-            guard let refcon else { return }
-            let g = Unmanaged<TabGroup>.fromOpaque(refcon).takeUnretainedValue()
-            switch note as String {
-            case kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification: Huddle.shared.windowGone(g)
-            default: Huddle.shared.windowChanged(g)
-            }
-        }, &obs)
-        guard created == .success, let obs else { return }
-        let ref = Unmanaged.passUnretained(g).toOpaque()
-        for n in [kAXMovedNotification, kAXResizedNotification, kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
-            AXObserverAddNotification(obs, w, n as CFString, ref)
+    /// Subscribes to the group's on-screen windows (the active tab's, plus the other side of a showing
+    /// split): moved or resized (keep the bar on them), and closed or minimized (react now instead of on
+    /// the next refresh). Windows that left the screen are dropped.
+    private func watch(_ g: TabGroup, _ wins: [String: (AXUIElement, pid_t)]) {
+        for (bid, old) in g.watches where wins[bid].map({ !CFEqual($0.0, old.window) }) ?? true {
+            old.stop()
+            g.watches[bid] = nil
         }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
-        g.observer = obs
-        g.observedWindow = w
-        g.observedBid = bid
+        for (bid, (w, pid)) in wins where g.watches[bid] == nil {
+            g.watches[bid] = WindowWatch(g, bid: bid, window: w, pid: pid)
+        }
     }
 
-    /// The active tab's window was just closed (e.g. ⌘W or its red button) or minimized. If the app
-    /// has no window left, switch to the nearest tab right away, like closing a browser tab. The
-    /// refresh loop would get there too, but only after a visible gap.
-    func windowGone(_ g: TabGroup) {
-        guard let bid = g.observedBid else { return }      // whose window it was, as of the notification
+    /// An on-screen window was just closed (e.g. ⌘W or its red button) or minimized. If the app has no
+    /// window left, switch to the nearest tab right away, like closing a browser tab. The refresh loop
+    /// would get there too, but only after a visible gap.
+    func windowGone(_ g: TabGroup, _ watch: WindowWatch, minimized: Bool) {
+        let bid = watch.bid                 // whose window it was, as of the notification
         // Let the app finish closing the window before asking it what's left.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [self] in
-            guard groups.contains(where: { $0 === g }), g.activeBid == bid, g.observedBid == bid,
+            guard groups.contains(where: { $0 === g }), g.watches[bid] === watch, g.shownMembers.contains(bid),
                   let app = Apps.running(bid), !app.isHidden else { return }
-            g.stopObserving()
+            watch.stop()
+            g.watches[bid] = nil
             if let w = g.windows[bid], !AX.isUsable(w) { g.windows[bid] = nil }
-            // Mid-switch, just launched (splash screens come and go), or the app has another window
-            // (or the one minimized): the normal refresh handles it.
-            guard Date() > suppressUntil, Date() > g.placingUntil, !isLaunching(app),
-                  !AX.hasAnyWindow(pid: app.processIdentifier) else { refreshAll(); return }
+            // Mid-switch, or just launched (splash screens come and go): the normal refresh handles it.
+            guard Date() > suppressUntil, Date() > g.placingUntil, !isLaunching(app) else { refreshAll(); return }
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let wasFront = front.map { $0 == bid || g.shownMembers.contains($0) } ?? false
+            // Minimizing a side of the split ends the split, and the other side fills the frame.
+            if minimized, g.isSplitShowing, AX.mainWindow(pid: app.processIdentifier) == nil,
+               let p = g.partner(of: bid), let pi = g.members.firstIndex(of: p) {
+                g.split = nil
+                g.syncedFrame = nil
+                save()
+                switchTo(g, pi, activate: wasFront)
+                return
+            }
+            // The app has another window (or the one minimized): the normal refresh handles it.
+            guard !AX.hasAnyWindow(pid: app.processIdentifier) else { refreshAll(); return }
             g.windowlessSince = nil
             g.windowless.insert(bid)
-            if let next = nearestTab(g, to: g.active) { switchTo(g, next, activate: app.isActive) } else { refreshAll() }
+            // A side of the split: the other side shows alone at full size until this one reopens. If it was
+            // the side you weren't focused on, the tab you're on stays, now at full size.
+            let next = bid == g.activeBid ? nextAfterClosing(g, g.active) : g.active
+            if let next { switchTo(g, next, activate: wasFront) } else { refreshAll() }
         }
     }
 
-    /// Called the instant the active window moves or resizes.
-    func windowChanged(_ g: TabGroup) {
+    /// Called the instant an on-screen window moves or resizes.
+    func windowChanged(_ g: TabGroup, _ bid: String) {
         guard groups.contains(where: { $0 === g }), Date() > suppressUntil,
-              let w = g.observedWindow, var f = AX.frame(w) else { return }
+              g.shownMembers.contains(bid), let w = g.watches[bid]?.window, var f = AX.frame(w) else { return }
         // Don't let the window's top edge go into the tab bar's space.
-        let clamped = Screens.clampBelowBar(f, previous: g.frame)
+        let clamped = Screens.clampBelowBar(f, previous: g.slot(bid))
         if clamped != f {
             AX.setFrame(w, clamped)
             f = AX.frame(w) ?? clamped
         }
+        if g.isSplitShowing {
+            // While the mouse is down the other side stays put (the bar is hidden meanwhile; see
+            // trackDrags, which fits the pair together on mouse-up). Otherwise it's keyboard tiling or an
+            // app moving itself: fit the pair together once it settles.
+            if NSEvent.pressedMouseButtons == 0 { scheduleReconcile(g) }
+            return
+        }
+        guard bid == g.activeBid else { return }
         g.frame = f
         if g.bar.isVisible {
             let live = clamped == f && Date() < g.liveUntil ? g.activeWID.flatMap(Screens.liveBounds) : nil
             g.bar.position(above: live ?? f)
+        }
+    }
+
+    /// Re-fits the split after one side moved or was resized, once things are quiet for 0.12 s. Our own
+    /// frame changes send notifications too; they end up here and find nothing to do.
+    private func scheduleReconcile(_ g: TabGroup) {
+        g.reconcileWork?.cancel()
+        let work = DispatchWorkItem { [weak g] in if let g { Huddle.shared.reconcile(g) } }
+        g.reconcileWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    /// Fits the split's two windows back together after one of them (P) moved or was resized:
+    /// - P moved: the whole group frame moves with it, and the other side follows.
+    /// - P was resized: the group's top and height come from P, its outer edge sets the group's edge on
+    ///   that side, and its inner edge is the new divider. The other side fills the rest.
+    /// Neither side gets narrower than its app allows. When both sides are in their slots, nothing happens.
+    private func reconcile(_ g: TabGroup) {
+        g.reconcileWork?.cancel()
+        g.reconcileWork = nil
+        guard groups.contains(where: { $0 === g }), g.isSplitShowing, let s = g.split, let old = g.frame,
+              NSEvent.pressedMouseButtons == 0, Date() > suppressUntil else { return }
+        var wins: [String: AXUIElement] = [:], frames: [String: CGRect] = [:]
+        for b in [s.left, s.right] {
+            // Full screen (green button) or minimized: leave it alone until it's back.
+            guard let a = Apps.running(b), !a.isHidden, let w = window(g, b, pid: a.processIdentifier),
+                  let f = AX.frame(w), !AX.bool(w, "AXFullScreen") else { return }
+            wins[b] = w
+            frames[b] = f
+        }
+        func near(_ a: CGRect, _ b: CGRect) -> Bool {
+            abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.maxX - b.maxX) < 1 && abs(a.maxY - b.maxY) < 1
+        }
+        let changed = [s.left, s.right].filter { b in g.slot(b).map { !near(frames[b]!, $0) } ?? false }
+        guard !changed.isEmpty else { return }
+        // Usually one side changed. If both did, go by the one you're focused on.
+        let p = changed.count == 1 ? changed[0] : (g.activeBid.flatMap { changed.contains($0) ? $0 : nil } ?? changed[0])
+        guard let pf = frames[p], let ps = g.slot(p) else { return }
+        var f = old
+        if abs(pf.width - ps.width) < 1 && abs(pf.height - ps.height) < 1 {
+            f = old.offsetBy(dx: pf.minX - ps.minX, dy: pf.minY - ps.minY)
+            f = Screens.clampBelowBar(f, previous: nil)
+        } else {
+            let divider: CGFloat
+            if p == s.left {
+                f = CGRect(x: pf.minX, y: pf.minY, width: old.maxX - pf.minX, height: pf.height)
+                divider = pf.maxX
+            } else {
+                f = CGRect(x: old.minX, y: pf.minY, width: pf.maxX - old.minX, height: pf.height)
+                divider = pf.minX
+            }
+            // An edge dragged past the other side's far edge: keep the old frame and put both back.
+            if f.width >= 400 {
+                g.split?.ratio = (divider - f.minX) / f.width
+            } else {
+                f = old
+            }
+            f = Screens.clampBelowBar(f, previous: old)
+        }
+        g.frame = f
+        // Narrower than the two apps allow together: the dragged edge stops where they still fit (the
+        // other outer edge stays put), instead of the split ending.
+        widenForPair(g, keepRight: p == s.left)
+        if let n = g.split { g.split?.ratio = clampedRatio(g, n) }
+        layoutPair(g, wins)
+        save()
+        refresh(g, order: Screens.windowOrder())
+    }
+
+    /// Puts both sides of the showing split in their slots. A side that won't get as narrow as its slot
+    /// moves the divider (or ends the split if the two can't fit, and the focused side fills the frame).
+    private func layoutPair(_ g: TabGroup, _ wins: [String: AXUIElement]) {
+        guard !wins.allSatisfy({ setSlot(g, $0.key, $0.value) }) else { return }
+        splitRefused(g)
+        if g.isSplitShowing {
+            for (b, w) in wins { setSlot(g, b, w) }
+        } else {
+            switchTo(g, g.active, activate: false)
         }
     }
 
@@ -1474,8 +1712,11 @@ final class Huddle: NSObject, NSMenuDelegate {
         if mouseDown {
             // 1. A separate window can't stay perfectly glued to another app's window mid-drag,
             //    so a group's bar disappears while its window is moved/resized.
-            for g in groups where g.activeBid == front {
-                guard let wid = g.activeWID, let live = Screens.liveBounds(wid) else { continue }
+            for g in groups where front.map(g.shownMembers.contains) == true {
+                // Each window on its own: dragging the edge between a split's two windows changes one of
+                // them but not the area they cover together.
+                let live = g.shownWIDs.compactMap(Screens.liveBounds)
+                guard live.count == g.shownWIDs.count, !live.isEmpty else { continue }
                 if g.dragStart == nil { g.dragStart = live; continue }
                 if !g.dragging, let start = g.dragStart, live != start {
                     g.dragging = true
@@ -1511,10 +1752,22 @@ final class Huddle: NSObject, NSMenuDelegate {
             for g in groups {
                 g.dragStart = nil
                 guard g.dragging else { continue }
+                if g.isSplitShowing {
+                    // One side moved or was resized: fit the other side to it first (AX can lag behind
+                    // the mouse for a moment), then fade the bar back in over the pair.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [self] in
+                        guard g.dragging, NSEvent.pressedMouseButtons == 0 else { return }   // a new drag began
+                        g.dragging = false
+                        reconcile(g)
+                        refreshAll()
+                        fade(g, to: Prefs.autoHide ? (g.revealed ? 1 : 0) : 1)
+                    }
+                    continue
+                }
                 g.dragging = false
                 g.liveUntil = Date().addingTimeInterval(0.5)     // AX can lag behind for a moment
-                if let wid = g.activeWID, let live = Screens.liveBounds(wid) { g.bar.position(above: live) }
-                windowChanged(g)        // apply the "stay below the tabs" rule to the final frame
+                if let live = Self.liveUnion(g.shownWIDs) { g.bar.position(above: live) }
+                if let b = g.activeBid { windowChanged(g, b) }   // apply the "stay below the tabs" rule to the final frame
                 refreshAll()
                 fade(g, to: Prefs.autoHide ? (g.revealed ? 1 : 0) : 1)
             }
@@ -1552,7 +1805,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         let mouse = NSEvent.mouseLocation
         let now = Date()
         for g in groups where g.bar.isVisible {
-            guard let wid = g.activeWID, let wf = Screens.liveBounds(wid) else { continue }
+            guard let wf = Self.liveUnion(g.shownWIDs) else { continue }
             let win = Screens.flip(wf)
             let edge = NSRect(x: win.minX, y: win.maxY - 8, width: win.width, height: 12)
             let overBar = g.revealed && g.bar.frame.insetBy(dx: -8, dy: -8).contains(mouse)
@@ -1577,6 +1830,12 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         g.bar.update(g)
         guard let bid = g.activeBid, let app = Apps.running(bid), !app.isHidden else { g.bar.hide(); return }
+        // A side of the split closed or reopened some other way (e.g. from the Dock): lay the windows out
+        // again, as a pair or with the side you're on at full size.
+        if settled, g.split?.contains(bid) == true, g.available(bid), g.pairShown != g.isSplitShowing, NSEvent.pressedMouseButtons == 0 {
+            switchTo(g, g.active, activate: false)
+            return
+        }
         guard let w = window(g, bid, pid: app.processIdentifier), var f = AX.frame(w),
               let wid = AX.windowID(w), !AX.bool(w, "AXFullScreen"), let space = Spaces.of(Int(wid))
         else {
@@ -1586,26 +1845,48 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         g.windowlessSince = nil
         if g.windowless.remove(bid) != nil { g.bar.update(g) }
-        observe(g, w, bid: bid, pid: app.processIdentifier)
         g.activeWID = wid
+        let pair = g.isSplitShowing
         if settled {
             // Fallback for apps that don't send move/resize notifications: fix it up after the
             // mouse is released (at most once a second).
-            let fixed = Screens.clampBelowBar(f, previous: g.frame)
+            let fixed = Screens.clampBelowBar(f, previous: g.slot(bid))
             if fixed != f, NSEvent.pressedMouseButtons == 0, Date().timeIntervalSince(g.lastFrameFix) > 1 {
                 g.lastFrameFix = Date()
                 AX.setFrame(w, fixed)
                 f = AX.frame(w) ?? f
             }
-            if f != g.frame { g.frame = f }
+            // A side of a split covers only part of the group frame, so it doesn't define it.
+            if !pair, f != g.frame { g.frame = f }
         }
+        // The other side of a showing split: the bar spans both windows.
+        var area = f
+        var wids = [wid]
+        var watched = [bid: (w, app.processIdentifier)]
+        if pair, let p = g.partner(of: bid), let pa = Apps.running(p), !pa.isHidden,
+           let pw = window(g, p, pid: pa.processIdentifier), let pf = AX.frame(pw), let pwid = AX.windowID(pw) {
+            // The other side went full screen (onto its own Space): no bar until it's back in its slot.
+            if AX.bool(pw, "AXFullScreen") { g.bar.hide(); return }
+            area = f.union(pf)
+            wids.append(pwid)
+            watched[p] = (pw, pa.processIdentifier)
+            // Fallback for apps that don't send move/resize notifications: if a side isn't in its slot
+            // once the mouse is up, fit the pair together (at most once a second).
+            if settled, NSEvent.pressedMouseButtons == 0, !g.dragging, Date().timeIntervalSince(g.lastFrameFix) > 1,
+               f != g.slot(bid) || pf != g.slot(p) {
+                g.lastFrameFix = Date()
+                scheduleReconcile(g)
+            }
+        }
+        watch(g, watched)
+        g.shownWIDs = wids
         let bar = g.bar
         // Position from the Accessibility frame. The window server's live frame is only used just
         // after a drag, when AX can lag. During a Space switch the live frame includes the slide
         // offset, which macOS also applies to the bar (it's on the same Space), so following it made
         // the bar trail behind the window and pop in at the end.
-        let live = Date() < g.liveUntil ? Screens.liveBounds(wid) : nil
-        let overlay = bar.position(above: live ?? f)
+        let live = Date() < g.liveUntil ? Self.liveUnion(wids) : nil
+        let overlay = bar.position(above: live ?? area)
         var justShown = false
         if !bar.isVisible {
             bar.alphaValue = 0          // order in invisibly, then move to the right Space
@@ -1619,12 +1900,16 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         // Normally the bar is stacked directly *below* the app window, so the window covers the
         // corner-fill strip except at its rounded corners. In overlay mode it goes just above it.
+        // With a split, below the lower of the two windows (else the strip would cover the top of the
+        // other one), or in overlay mode above the upper one.
         if space == Spaces.active && bar.level == .normal {
             let barID = CGWindowID(bar.windowNumber)
-            let wi = order.firstIndex(of: wid), bi = order.firstIndex(of: barID)
+            let idx = wids.compactMap { order.firstIndex(of: $0) }
+            let wi = idx.count == wids.count ? (overlay ? idx.min() : idx.max()) : nil
+            let bi = order.firstIndex(of: barID)
             let inPlace = wi != nil && bi != nil && bi! == wi! + (overlay ? -1 : 1)
             if bar.needsOrder || !inPlace {
-                bar.order(overlay ? .above : .below, relativeTo: Int(wid))
+                bar.order(overlay ? .above : .below, relativeTo: Int(wi.map { order[$0] } ?? wid))
                 bar.needsOrder = false
             }
         }
@@ -1635,6 +1920,13 @@ final class Huddle: NSObject, NSMenuDelegate {
             bar.alphaValue = 1
             bar.ignoresMouseEvents = false
         }
+    }
+
+    /// The window server frame spanning all of `wids`.
+    private static func liveUnion(_ wids: [CGWindowID]) -> CGRect? {
+        let frames = wids.compactMap(Screens.liveBounds)
+        guard let first = frames.first, frames.count == wids.count else { return nil }
+        return frames.dropFirst().reduce(first) { $0.union($1) }
     }
 
     /// The active tab's app is running but has no window to show.
@@ -1649,7 +1941,13 @@ final class Huddle: NSObject, NSMenuDelegate {
         g.windowlessSince = nil
         g.windowless.insert(bid)
         // Like closing a browser tab: show the nearest app in the group that still has a window.
-        if let next = nearestTab(g, to: g.active) { switchTo(g, next, activate: app.isActive) } else { g.bar.update(g) }
+        if let next = nextAfterClosing(g, g.active) { switchTo(g, next, activate: app.isActive) } else { g.bar.update(g) }
+    }
+
+    /// Where to go when tab `i` closes: the other side of its split if it can show, else the nearest tab.
+    private func nextAfterClosing(_ g: TabGroup, _ i: Int) -> Int? {
+        if g.members.indices.contains(i), let p = g.partner(of: g.members[i]), let pi = g.members.firstIndex(of: p), g.available(p) { return pi }
+        return nearestTab(g, to: i)
     }
 
     /// The closest tab to `i` whose app is open and has a window.
@@ -1675,15 +1973,11 @@ final class Huddle: NSObject, NSMenuDelegate {
         guard trusted, NSEvent.pressedMouseButtons == 0, Date() > suppressUntil else { return }
         for g in groups {
             guard let f = g.frame, f != g.syncedFrame else { continue }
-            for bid in g.members where bid != g.activeBid {
-                guard let a = Apps.running(bid), a.isHidden else { continue }
-                // Prefer the window this tab last showed; otherwise the app's biggest-looking window
-                // (never resize a small panel or dialog to the group's size).
-                var w = g.windows[bid].flatMap { AX.frame($0) != nil ? $0 : nil }
-                if w == nil, let any = AX.anyWindow(pid: a.processIdentifier), let af = AX.frame(any),
-                   af.width >= 400, af.height >= 300 { w = any }
-                guard let w else { continue }
-                if AX.frame(w) != f { AX.setFrame(w, f) }
+            let shown = g.shownMembers
+            for bid in g.members where !shown.contains(bid) {
+                // A side of the split goes to its half, everything else to the whole frame.
+                guard let a = Apps.running(bid), a.isHidden, let w = hiddenWindow(g, bid, a) else { continue }
+                if !setSlot(g, bid, w) { splitRefused(g); setSlot(g, bid, w) }
             }
             g.syncedFrame = f
         }
@@ -1693,15 +1987,48 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     func switchTo(_ g: TabGroup, _ index: Int, activate: Bool) {
         guard g.members.indices.contains(index) else { return }
-        if g.opening != nil { g.opening = nil; g.bar.update(g) }     // a new switch cancels a pending open
-        if let app = Apps.running(g.members[index]), !isLaunching(app), hasWindow(app) {
+        if g.opening != nil { g.opening = nil; g.openFocus = nil; g.bar.update(g) }   // a new switch cancels a pending open
+        let bid = g.members[index]
+        func ready(_ a: NSRunningApplication?) -> Bool { a.map { !isLaunching($0) && hasWindow($0) } ?? false }
+        // The other side of the split that's showing is already on screen: only the focus moves.
+        if index != g.active, g.isSplitShowing, let cur = g.activeBid, g.partner(of: cur) == bid,
+           let app = Apps.running(bid), !app.isHidden, ready(app) {
+            focusSide(g, index, app, activate: activate)
+            return
+        }
+        if let app = Apps.running(bid), ready(app) {
             show(g, index, app, activate: activate)
         } else {
-            open(g, index, activate: activate)
+            open(g, index, activate: activate, focus: bid)
         }
     }
 
-    /// Shows a tab whose app is open with a window: unhide it, put it in the frame, hide the others.
+    /// Moves the focus to the other side of the showing split. Nothing hides or moves.
+    private func focusSide(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
+        let bid = g.members[index]
+        g.active = index
+        suppressUntil = Date().addingTimeInterval(0.3)
+        switchTarget = bid
+        g.pairShown = g.isSplitShowing
+        g.bar.update(g)
+        if activate {
+            app.activate()
+            if let w = window(g, bid, pid: app.processIdentifier) { AX.focus(w, pid: app.processIdentifier) }
+        }
+        refreshAll()
+        save()
+    }
+
+    /// A hidden member's window to resize: the one its tab last showed, else its biggest-looking one
+    /// (never a small panel or dialog).
+    private func hiddenWindow(_ g: TabGroup, _ bid: String, _ a: NSRunningApplication) -> AXUIElement? {
+        if let w = g.windows[bid], AX.frame(w) != nil { return w }
+        if let any = AX.anyWindow(pid: a.processIdentifier), let af = AX.frame(any), af.width >= 400, af.height >= 300 { return any }
+        return nil
+    }
+
+    /// Shows a tab whose app is open with a window: unhide it (and the other side, for a split), put it
+    /// in the frame, hide the others.
     private func show(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
         let previous = g.active
         // Work out the group's Space before anything changes (from the window it's showing now).
@@ -1711,9 +2038,17 @@ final class Huddle: NSObject, NSMenuDelegate {
         let bid = g.members[index]
         suppressUntil = Date().addingTimeInterval(0.5)
         switchTarget = bid
+        g.pairShown = g.isSplitShowing
         g.bar.update(g)
-        if let home { bring(app, g, to: home) }
-        if app.isHidden { app.unhide() }
+        for b in g.shownMembers {
+            guard let a = Apps.running(b) else { continue }
+            if let home { bring(a, g, to: home) }
+            if a.isHidden {
+                // Into its slot while still hidden, so it appears at the right size.
+                if let w = hiddenWindow(g, b, a), !setSlot(g, b, w) { splitRefused(g) }
+                a.unhide()
+            }
+        }
         place(g, app, previous: previous, attempts: 15, activate: activate)
         save()
     }
@@ -1743,10 +2078,11 @@ final class Huddle: NSObject, NSMenuDelegate {
     /// switches to it once its window exists. Until then the current tab stays on screen and the tab
     /// shows a spinner. Switching straight away made the bar vanish and jump between tabs while the
     /// app started up.
-    private func open(_ g: TabGroup, _ index: Int, activate: Bool) {
+    private func open(_ g: TabGroup, _ index: Int, activate: Bool, focus: String) {
         let bid = g.members[index]
         let app = Apps.running(bid)
         g.opening = bid
+        g.openFocus = focus
         g.bar.update(g)
         // An app that's still starting up (e.g. opened from the Dock) makes its own window.
         if app.map(isLaunching) != true { request(bid, visibly: false) }
@@ -1772,8 +2108,20 @@ final class Huddle: NSObject, NSMenuDelegate {
             g.opening = nil
             g.windows[bid] = w
             g.windowless.remove(bid)
-            if let f = g.frame, AX.frame(w) != f { AX.setFrame(w, f) }     // usually while it's still hidden
-            if let i = g.members.firstIndex(of: bid) { show(g, i, app, activate: activate) }
+            if let f = g.slot(bid), AX.frame(w) != f { AX.setFrame(w, f) }     // usually while it's still hidden
+            // The tab that was clicked. For a split it can be the other side, which may need opening too.
+            let focus = g.openFocus ?? bid
+            g.openFocus = nil
+            guard let fi = g.members.firstIndex(of: focus) else { return }
+            if focus != bid {
+                guard let fapp = Apps.running(focus), bigWindow(fapp) != nil else {
+                    open(g, fi, activate: activate, focus: focus)
+                    return
+                }
+                show(g, fi, fapp, activate: activate)
+            } else {
+                show(g, fi, app, activate: activate)
+            }
             return
         }
         let waited = Date().timeIntervalSince(start)
@@ -1783,7 +2131,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             retried = true
             request(bid, visibly: true)
         }
-        guard waited < 20 else { g.opening = nil; g.bar.update(g); return }    // give up; the tab stays dim
+        guard waited < 20 else { g.opening = nil; g.openFocus = nil; g.bar.update(g); return }    // give up; the tab stays dim
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             self.waitForWindow(g, bid, activate: activate, since: start, retried: retried)
         }
@@ -1812,20 +2160,34 @@ final class Huddle: NSObject, NSMenuDelegate {
     private func place(_ g: TabGroup, _ app: NSRunningApplication, previous: Int, attempts: Int, activate: Bool) {
         guard let bid = app.bundleIdentifier, g.activeBid == bid else { return }
         let pid = app.processIdentifier
-        if let w = AX.mainWindow(pid: pid) {
-            g.windows[bid] = w
-            g.windowless.remove(bid)
+        // Every app on screen for this tab: just this one, or both sides of a split.
+        let shown = g.shownMembers
+        var wins: [String: AXUIElement] = [:]
+        for b in shown { if let a = Apps.running(b), let w = AX.mainWindow(pid: a.processIdentifier) { wins[b] = w } }
+        if let w = wins[bid], wins.count == shown.count {
+            for (b, bw) in wins { g.windows[b] = bw; g.windowless.remove(b) }
             if g.frame == nil, let f = AX.frame(w) { g.frame = Screens.roomForBar(f) }
-            if let f = g.frame, AX.frame(w) != f { AX.setFrame(w, f) }   // usually already in place
+            // Usually already in place. A side that won't get as narrow as its slot teaches us its minimum
+            // width: move the divider (or end the split if the two can't fit) and place them again.
+            if !wins.allSatisfy({ setSlot(g, $0.key, $0.value) }) {
+                splitRefused(g)
+                for (b, bw) in wins where g.shownMembers.contains(b) { setSlot(g, b, bw) }
+            }
+            // Activating an app only brings its own windows forward. Raise the other side too, so it
+            // isn't left under some other app's window.
+            let focusing = activate || app.isActive
+            if focusing { for (b, bw) in wins where b != bid { AXUIElementPerformAction(bw, kAXRaiseAction as CFString) } }
             if activate { app.activate(); AX.focus(w, pid: pid) }
-            hideOthers(g, except: bid, focus: activate ? app : nil)
+            // Hide the old tab only now that every side is in place, so the desktop never shows through.
+            hideOthers(g, except: Set(g.shownMembers), focus: focusing ? app : nil)
         } else if attempts > 0 {
             g.placingUntil = Date().addingTimeInterval(0.6)
             if attempts == 15 {
                 // Running but no window (e.g. you closed it): "reopen" it like clicking its Dock icon.
-                if let url = app.bundleURL {
+                for b in shown where wins[b] == nil {
+                    guard let url = Apps.running(b)?.bundleURL else { continue }
                     let cfg = NSWorkspace.OpenConfiguration()
-                    cfg.activates = activate
+                    cfg.activates = activate && b == bid
                     NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
                 }
             }
@@ -1838,9 +2200,9 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
     }
 
-    private func hideOthers(_ g: TabGroup, except bid: String, focus app: NSRunningApplication?) {
+    private func hideOthers(_ g: TabGroup, except shown: Set<String>, focus app: NSRunningApplication?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
-            for other in g.members where other != bid {
+            for other in g.members where !shown.contains(other) {
                 self.whenCovered.removeValue(forKey: other)?()     // close its window / quit it, now that it's covered
                 if let a = Apps.running(other), !a.isHidden { a.hide() }
             }
@@ -1861,7 +2223,20 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     /// Runs `action` on a tab's app. If it's the tab you're on, the nearest tab is shown first.
     private func whenSwitchedAway(from bid: String, in g: TabGroup, _ action: @escaping () -> Void) {
-        guard g.activeBid == bid, let i = g.members.firstIndex(of: bid), let next = nearestTab(g, to: i) else {
+        // A side of the split: it counts as closed from now on, so the split waits for it. If it's on
+        // screen, the other side grows over it to full size first, and the action runs behind it.
+        if let p = g.partner(of: bid) {
+            let shownSide = g.isSplitShowing
+            g.windowless.insert(bid)
+            g.syncedFrame = nil
+            if shownSide, let pi = g.members.firstIndex(of: p) {
+                whenCovered[bid] = action
+                switchTo(g, pi, activate: true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.whenCovered.removeValue(forKey: bid)?() }
+                return
+            }
+        }
+        guard g.activeBid == bid, let i = g.members.firstIndex(of: bid), let next = nextAfterClosing(g, i) else {
             action()
             return
         }
@@ -1911,19 +2286,45 @@ final class Huddle: NSObject, NSMenuDelegate {
                 // Being opened for its tab: waitForWindow switches to it once its window exists.
             } else if switching, let t = switchTarget, t != bid, g.members.contains(t) {
                 // Side effect of hiding the old tab; ignore.
+            } else if i != g.active, g.isSplitShowing, let cur = g.activeBid, g.partner(of: cur) == bid {
+                // You clicked the other side's window: only the focus moves, nothing hides.
+                g.active = i
+                g.bar.update(g)
+                save()
             } else if i != g.active {
-                // ⌘Tab / Dock click on another app in the group → switch to its tab.
+                // ⌘Tab / Dock click on another app in the group → switch to its tab (both sides, for a split).
                 switchTo(g, i, activate: false)
             } else if !switching {
                 // Active tab came forward (e.g. just launched or reopened): make sure it's in place.
-                let othersVisible = g.members.contains { $0 != bid && Apps.running($0)?.isHidden == false }
+                let shown = g.shownMembers
+                let othersVisible = g.members.contains { !shown.contains($0) && Apps.running($0)?.isHidden == false }
                 let w = AX.mainWindow(pid: app.processIdentifier)
-                if othersVisible || w == nil || (g.frame != nil && w.flatMap(AX.frame) != g.frame) {
+                let slot = g.slot(bid)
+                if othersVisible || w == nil || (slot != nil && w.flatMap(AX.frame) != slot) {
                     place(g, app, previous: i, attempts: 15, activate: false)
+                } else if g.isSplitShowing, let p = g.partner(of: bid), lastFront.map(shown.contains) != true,
+                          let pa = Apps.running(p), !pa.isHidden, let pw = window(g, p, pid: pa.processIdentifier) {
+                    // Back from another app: activating this side only raised its own windows. Raise the
+                    // other side too, so it isn't left under that app's windows.
+                    AXUIElementPerformAction(pw, kAXRaiseAction as CFString)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        if !app.isActive, g.activeBid == bid { app.activate() }
+                    }
                 }
             }
         }
+        lastFront = bid
         updateHotKeys()
+        refreshAll()
+    }
+
+    /// ⌘H on a side of the split that's showing hides the other side too: the pair hides as a unit.
+    @objc private func appHidden(_ n: Notification) {
+        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, let bid = app.bundleIdentifier {
+            for g in groups where g.isSplitShowing && g.shownMembers.contains(bid) {
+                if let p = g.partner(of: bid), let pa = Apps.running(p), !pa.isHidden { pa.hide() }
+            }
+        }
         refreshAll()
     }
 
@@ -1939,8 +2340,9 @@ final class Huddle: NSObject, NSMenuDelegate {
               g.activeBid != bid, g.opening != bid,     // being opened for its tab: waitForWindow handles it
               !app.isActive else { return }   // if it came forward, it's the active tab now
         if let w = AX.mainWindow(pid: app.processIdentifier) {
-            if let f = g.frame { AX.setFrame(w, f) }
-            if Apps.running(g.activeBid) != nil { app.hide() }
+            if let f = g.slot(bid) { AX.setFrame(w, f) }
+            // The other side of the split that's showing stays on screen, next to its partner.
+            if Apps.running(g.activeBid) != nil, !g.shownMembers.contains(bid) { app.hide() }
             refreshAll()
         } else if attempts > 0 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.tuckIn(g, app, attempts: attempts - 1) }
@@ -1953,6 +2355,15 @@ final class Huddle: NSObject, NSMenuDelegate {
         for g in groups where g.members.contains(bid) {
             g.windows[bid] = nil
             g.windowless.remove(bid)
+            // A side quit: the split waits for it, and the other side fills the frame meanwhile.
+            if let p = g.partner(of: bid) {
+                g.syncedFrame = nil
+                let wasOnScreen = g.activeBid == bid || (g.pairShown && g.activeBid == p)
+                if wasOnScreen, let pi = g.members.firstIndex(of: p), g.available(p) {
+                    switchTo(g, pi, activate: false)
+                    continue
+                }
+            }
             if g.activeBid == bid,
                let next = g.members.indices.first(where: { g.members[$0] != bid && Apps.running(g.members[$0]) != nil }) {
                 switchTo(g, next, activate: false)
@@ -1974,6 +2385,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             for bid in bids where !g.members.contains(bid) { detach(bid) }   // pull from other groups
             g.members = bids
             g.title = title
+            g.validateSplit()
             for bid in removed {
                 g.windows[bid] = nil
                 if let a = Apps.running(bid), a.isHidden { a.unhide() }
@@ -2011,11 +2423,179 @@ final class Huddle: NSObject, NSMenuDelegate {
     func moveTab(_ g: TabGroup, from: Int, to: Int) {
         guard g.members.indices.contains(from), g.members.indices.contains(to), from != to else { return }
         let activeBid = g.activeBid
+        let oldSplit = g.split
+        let wasShowing = g.isSplitShowing
         let bid = g.members.remove(at: from)
         g.members.insert(bid, at: to)
+        if let s = g.split {
+            if let p = s.partner(of: bid), let pi = g.members.firstIndex(of: p), let bi = g.members.firstIndex(of: bid) {
+                // A side dropped on the other side of its partner swaps them; anywhere else ends the split.
+                if abs(pi - bi) == 1 {
+                    if (bi < pi) != (bid == s.left) { g.split = Split(left: s.right, right: s.left, ratio: 1 - s.ratio) }
+                } else {
+                    g.split = nil
+                }
+                g.syncedFrame = nil
+            } else {
+                g.validateSplit()        // a tab dropped between the two sides goes after the pair
+            }
+        }
         if let activeBid, let i = g.members.firstIndex(of: activeBid) { g.active = i }
+        if g.split != oldSplit {
+            splitChanged(g, reshow: wasShowing)
+            return
+        }
         refreshAll()
         save()
+    }
+
+    // MARK: Split view
+
+    /// Why two apps can't sit side by side in the group's frame (their minimum widths add up to more
+    /// than it), or nil if they fit.
+    func splitProblem(_ g: TabGroup, _ a: String, _ b: String) -> String? {
+        guard let width = g.frame?.width, MinWidths.of(a) + MinWidths.of(b) > width else { return nil }
+        return "\(Apps.name(a)) and \(Apps.name(b)) don't fit side by side"
+    }
+
+    /// Widens the group's frame, within its screen, so both sides of the split fit at their minimum
+    /// widths. `keepRight` keeps the right edge where it is (the left edge was dragged), else the left.
+    private func widenForPair(_ g: TabGroup, keepRight: Bool) {
+        guard let s = g.split, var f = g.frame, let v = Screens.visibleAX(for: f) else { return }
+        let need = max(MinWidths.of(s.left), 200) + max(MinWidths.of(s.right), 200)
+        guard f.width < need, need <= v.width else { return }
+        if keepRight { f.origin.x = f.maxX - need }
+        f.size.width = need
+        if f.minX < v.minX { f.origin.x = v.minX }
+        if f.maxX > v.maxX { f.origin.x = v.maxX - need }
+        g.frame = f
+    }
+
+    /// Keeps the divider where neither side is narrower than its app allows.
+    private func clampedRatio(_ g: TabGroup, _ s: Split) -> CGFloat {
+        guard let w = g.frame?.width, w > 0 else { return s.ratio }
+        // Apps whose minimum isn't known yet still keep 200 pt, so a drag can't squeeze a side to nothing.
+        let lo = max(MinWidths.of(s.left), 200) / w, hi = 1 - max(MinWidths.of(s.right), 200) / w
+        guard lo <= hi else { return 0.5 }
+        return min(max(s.ratio, lo), hi)
+    }
+
+    /// Puts a member's window in its slot. For a side of the split, reads back the width the app
+    /// accepted: if it's wider, that's the app's minimum width, which is saved. Returns false then.
+    @discardableResult
+    private func setSlot(_ g: TabGroup, _ bid: String, _ w: AXUIElement) -> Bool {
+        guard let s = g.slot(bid) else { return true }
+        if AX.frame(w) != s { AX.setFrame(w, s) }
+        guard g.split?.contains(bid) == true, let got = AX.frame(w), got.width > s.width + 1 else { return true }
+        MinWidths.set(bid, got.width)
+        return false
+    }
+
+    /// A side turned out wider than its slot (its minimum width was just learned): move the divider so
+    /// both fit, or end the split if they can't.
+    private func splitRefused(_ g: TabGroup) {
+        guard let s = g.split else { return }
+        widenForPair(g, keepRight: false)
+        if let why = splitProblem(g, s.left, s.right) {
+            NSLog("Huddle: \(why); ending the split")
+            g.split = nil
+        } else {
+            g.split?.ratio = clampedRatio(g, s)
+        }
+        g.syncedFrame = nil
+        save()
+    }
+
+    /// Shows `other` next to `keep`. If `keep` is already a side of the split, `other` replaces its
+    /// partner on the same side; otherwise `other` goes on the right. Any earlier split ends.
+    func startSplit(_ g: TabGroup, keep: String, with other: String) {
+        guard keep != other, g.members.contains(keep), g.members.contains(other) else { return }
+        if let why = splitProblem(g, keep, other) { NSSound.beep(); NSLog("Huddle: \(why)"); return }
+        let old = g.split
+        let focused = g.activeBid
+        g.members.removeAll { $0 == other }
+        let k = g.members.firstIndex(of: keep)!
+        var s: Split
+        if let old, old.right == keep {
+            g.members.insert(other, at: k)
+            s = Split(left: other, right: keep, ratio: old.ratio)
+        } else {
+            g.members.insert(other, at: k + 1)
+            s = Split(left: keep, right: other, ratio: old?.left == keep ? old!.ratio : 0.5)
+        }
+        s.ratio = clampedRatio(g, s)
+        let wasShowing = g.isSplitShowing
+        g.split = s
+        if let focused, let i = g.members.firstIndex(of: focused) { g.active = i }
+        splitChanged(g, reshow: wasShowing || g.isSplitShowing)
+    }
+
+    func swapSides(_ g: TabGroup) {
+        guard let s = g.split, let li = g.members.firstIndex(of: s.left), let ri = g.members.firstIndex(of: s.right) else { return }
+        let focused = g.activeBid
+        g.members.swapAt(li, ri)
+        var n = Split(left: s.right, right: s.left, ratio: 1 - s.ratio)   // each app keeps its width
+        n.ratio = clampedRatio(g, n)
+        g.split = n
+        if let focused, let i = g.members.firstIndex(of: focused) { g.active = i }
+        splitChanged(g, reshow: g.isSplitShowing)
+    }
+
+    func unsplit(_ g: TabGroup) {
+        guard g.split != nil else { return }
+        let wasShowing = g.isSplitShowing
+        g.split = nil
+        splitChanged(g, reshow: wasShowing)
+    }
+
+    /// After the split changed: if it's (or was) on screen, put the windows where they now belong.
+    private func splitChanged(_ g: TabGroup, reshow: Bool) {
+        g.syncedFrame = nil
+        save()
+        if reshow { switchTo(g, g.active, activate: true) } else { refreshAll() }
+    }
+
+    /// ⌥-click on a tab: show it next to the tab you're on. With a split showing, it replaces the side
+    /// you're not focused on.
+    func optionClick(_ bid: String, in g: TabGroup) {
+        guard let front = g.activeBid, bid != front, let i = g.members.firstIndex(of: bid) else { return }
+        if g.split?.contains(bid) == true { switchTo(g, i, activate: true); return }
+        startSplit(g, keep: front, with: bid)
+    }
+
+    /// The split items for a tab's menu (also used by the menu bar's group menu).
+    private func addSplitItems(_ m: NSMenu, _ g: TabGroup, for bid: String) {
+        if let s = g.split, s.contains(bid) {
+            m.addItem(ActionItem("Swap Sides") { [weak g] in if let g { Huddle.shared.swapSides(g) } })
+            m.addItem(ActionItem("Unsplit \(Apps.name(s.left)) and \(Apps.name(s.right))") { [weak g] in
+                if let g { Huddle.shared.unsplit(g) }
+            })
+        } else if let keep = g.activeBid, keep != bid {
+            // Another tab: put it beside the one you're on.
+            let title = "Split View with \(Apps.name(keep))"
+            if let why = splitProblem(g, keep, bid) {
+                m.addItem(disabledItem(title))
+                m.addItem(disabledItem(why))
+            } else {
+                m.addItem(ActionItem(title) { [weak g] in if let g { Huddle.shared.startSplit(g, keep: keep, with: bid) } })
+            }
+        } else if g.members.count > 1 {
+            // The tab you're on: pick what goes beside it.
+            let sub = NSMenu()
+            for other in g.members where other != bid {
+                let item: NSMenuItem
+                if splitProblem(g, bid, other) != nil {
+                    item = disabledItem("\(Apps.name(other)) — doesn't fit beside \(Apps.name(bid))")
+                    item.image = Apps.icon(other)
+                } else {
+                    item = ActionItem(Apps.name(other), image: Apps.icon(other)) { [weak g] in
+                        if let g { Huddle.shared.startSplit(g, keep: bid, with: other) }
+                    }
+                }
+                sub.addItem(item)
+            }
+            m.addItem(submenuItem("Split View with", sub))
+        }
     }
 
     private func detach(_ bid: String) {
@@ -2025,6 +2605,8 @@ final class Huddle: NSObject, NSMenuDelegate {
     func remove(_ bid: String, from g: TabGroup) {
         guard let i = g.members.firstIndex(of: bid) else { return }
         let wasActive = i == g.active
+        let wasShownSide = !wasActive && g.isSplitShowing && g.shownMembers.contains(bid)
+        if g.split?.contains(bid) == true { g.split = nil; g.syncedFrame = nil }
         g.members.remove(at: i)
         g.windows[bid] = nil
         g.windowless.remove(bid)
@@ -2032,7 +2614,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         if g.members.count < 2 { dissolve(g); return }
         if i < g.active { g.active -= 1 }
         g.active = min(g.active, g.members.count - 1)
-        if wasActive { switchTo(g, g.active, activate: true) }
+        if wasActive || wasShownSide { switchTo(g, g.active, activate: true) }
         refreshAll()
         save()
     }
@@ -2081,7 +2663,14 @@ final class Huddle: NSObject, NSMenuDelegate {
             g.syncedFrame = nil
             g.revealed = false
             g.lastFrameFix = .distantPast
-            if let w = g.observedWindow, let f = AX.frame(w) {
+            if g.isSplitShowing, let f = g.frame {
+                // The pair moves down (or up) together, keeping the divider.
+                let fixed = Screens.clampBelowBar(f, previous: nil)
+                if fixed != f {
+                    g.frame = fixed
+                    layoutPair(g, g.watches.mapValues(\.window))
+                }
+            } else if let w = g.activeBid.flatMap({ g.watches[$0]?.window }), let f = AX.frame(w) {
                 let fixed = Screens.clampBelowBar(f, previous: nil)
                 if fixed != f { AX.setFrame(w, fixed); g.frame = AX.frame(w) ?? fixed }
             }
@@ -2122,6 +2711,8 @@ final class Huddle: NSObject, NSMenuDelegate {
         })
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
         m.addItem(.separator())
+        addSplitItems(m, g, for: bid)
+        m.addItem(.separator())
         let name = Apps.name(bid), running = Apps.running(bid) != nil
         if running && !g.windowless.contains(bid) {
             m.addItem(ActionItem("Close \(name) Window") { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } })
@@ -2139,9 +2730,15 @@ final class Huddle: NSObject, NSMenuDelegate {
         for (i, bid) in g.members.enumerated() {
             var title = Apps.name(bid)
             if let badge = DockBadges.current[bid] { title += badge.isEmpty ? "  •" : "  (\(badge))" }
-            m.addItem(ActionItem(title, image: Apps.icon(bid), state: i == g.active ? .on : .off) { [weak g] in
+            // ✓ the focused tab, – the other side of a split that's showing.
+            let state: NSControl.StateValue = i == g.active ? .on : g.shownMembers.contains(bid) ? .mixed : .off
+            m.addItem(ActionItem(title, image: Apps.icon(bid), state: state) { [weak g] in
                 if let g { Huddle.shared.switchTo(g, i, activate: true) }
             })
+        }
+        if let bid = g.activeBid {
+            m.addItem(.separator())
+            addSplitItems(m, g, for: bid)
         }
         m.addItem(.separator())
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
@@ -2254,7 +2851,10 @@ final class Huddle: NSObject, NSMenuDelegate {
     // MARK: Persistence
 
     func save() {
-        let saved = groups.map { SavedGroup(title: $0.title, id: $0.id, members: $0.members, active: $0.active, frame: $0.frame) }
+        let saved = groups.map {
+            SavedGroup(title: $0.title, id: $0.id, members: $0.members, active: $0.active, frame: $0.frame,
+                       split: $0.split.map { [$0.left, $0.right] }, ratio: $0.split.map { Double($0.ratio) })
+        }
         guard let data = try? JSONEncoder().encode(saved), data != lastSaved else { return }
         UserDefaults.standard.set(data, forKey: "groups")
         lastSaved = data
@@ -2265,8 +2865,14 @@ final class Huddle: NSObject, NSMenuDelegate {
               let saved = try? JSONDecoder().decode([SavedGroup].self, from: data) else { return }
         lastSaved = data
         groups = saved.filter { $0.members.count >= 2 }.map {
-            let g = TabGroup(id: $0.id, members: $0.members, active: min(max(0, $0.active), $0.members.count - 1), frame: $0.frame)
+            // Saved under a shorter tab bar (or none), the frame may reach into the bar's space.
+            let frame = $0.frame.map { Screens.clampBelowBar($0, previous: nil) }
+            let g = TabGroup(id: $0.id, members: $0.members, active: min(max(0, $0.active), $0.members.count - 1), frame: frame)
             g.title = $0.title
+            if let s = $0.split, s.count == 2 {
+                g.split = Split(left: s[0], right: s[1], ratio: CGFloat(min(max($0.ratio ?? 0.5, 0.1), 0.9)))
+                g.validateSplit()
+            }
             return g
         }
     }
