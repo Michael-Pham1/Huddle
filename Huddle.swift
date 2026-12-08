@@ -759,7 +759,8 @@ final class TabView: NSView, NSViewToolTipOwner {
         // The active tab's fill is the bar's sliding highlight; tabs only draw a hover fill.
         if hovering && !active && !shown {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
+            let r = vertical && kind == .app ? bounds.insetBy(dx: TabBar.rowFillInset.width, dy: TabBar.rowFillInset.height) : bounds
+            NSBezierPath(roundedRect: r, xRadius: tabRadius, yRadius: tabRadius).fill()
         }
         guard buttonsShown else { return }
         let b = buttons
@@ -1130,20 +1131,26 @@ final class TabBar: NSPanel {
         return slotFrame(idx[0]).union(slotFrame(idx[1]))
     }
 
+    /// Sidebar rows keep their spacing, but the highlight (and the hover fill) sits a little inside the row.
+    static let rowFillInset = NSSize(width: 2, height: 3)
+    private func fill(_ r: NSRect) -> NSRect {
+        vertical ? r.insetBy(dx: Self.rowFillInset.width, dy: Self.rowFillInset.height) : r
+    }
+
     /// The active-tab highlight is one view that glides between tabs. When the active tab is a side of
     /// the split, it stretches over both of the split's tabs, so they read as one joined capsule.
     private func placeHighlight(animated: Bool) {
         let joined = pairRect()
         let pairShowing = pairLive
         if let joined, !pairShowing {
-            pairOutline.frame = joined
+            pairOutline.frame = fill(joined)
             pairOutline.radius = tabRadius
             pairOutline.isHidden = false
         } else {
             pairOutline.isHidden = true
         }
         guard let i = tabViews.firstIndex(where: { $0.bid == activeBid }) else { highlight.isHidden = true; return }
-        let target = pairShowing ? (joined ?? slotFrame(i)) : slotFrame(i)
+        let target = fill(pairShowing ? (joined ?? slotFrame(i)) : slotFrame(i))
         let wasHidden = highlight.isHidden || highlight.frame.isEmpty
         highlight.isHidden = false
         highlight.radius = tabRadius
@@ -1352,12 +1359,12 @@ final class TabBar: NSPanel {
                 for o in tabViews where o !== t {
                     if slot == dragTo { slot += 1 }
                     o.animator().frame = slotFrame(slot)
-                    if o.bid == activeBid { highlight.animator().frame = slotFrame(slot) }
+                    if o.bid == activeBid { highlight.animator().frame = fill(slotFrame(slot)) }
                     slot += 1
                 }
             }
         }
-        if t.bid == activeBid { highlight.frame = t.frame }
+        if t.bid == activeBid { highlight.frame = fill(t.frame) }
     }
 
     private func dragEnded(_ t: TabView, _ p: NSPoint) {
