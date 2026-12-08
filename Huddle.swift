@@ -82,6 +82,8 @@ var cornerFill: CGFloat { Prefs.autoHide ? 0 : 40 }
 let sidebarIconsOnly: CGFloat = 52
 let sidebarMinNamed: CGFloat = 110
 let sidebarMax: CGFloat = 360
+/// Sidebar rows show the window's title on a second line only when the sidebar is wider than this.
+let sidebarMinTitles: CGFloat = 160
 /// The docked sidebar's panel always reaches this far from its outer edge (the widest sidebar plus the
 /// corner fill). The part past the sidebar's width sits behind the window, so widening the sidebar by
 /// dragging the window's edge reveals glass that's already there.
@@ -483,6 +485,10 @@ final class TabView: NSView, NSViewToolTipOwner {
     var active = false { didSet { if active != oldValue { styleLabel(); needsDisplay = true } } }
     /// The other side of the split that's showing: on screen, but not the focused app.
     var shown = false { didSet { if shown != oldValue { styleLabel(); needsDisplay = true } } }
+    /// Sidebar rows: room for the window's title under the name (see `sidebarMinTitles`).
+    var showsSubtitle = true {
+        didSet { if showsSubtitle != oldValue { needsLayout = true } }
+    }
     var iconOnly = false {
         didSet {
             guard iconOnly != oldValue else { return }
@@ -628,9 +634,11 @@ final class TabView: NSView, NSViewToolTipOwner {
         guard kind == .app else {
             if vertical && kind == .add {
                 // "+ Add App", lined up with the rows' icons and names. Icons only: just the +.
-                let s: CGFloat = compact ? 16 : 20
-                iconView.frame = NSRect(x: iconOnly ? (bounds.width - s) / 2 : 8, y: (h - s) / 2, width: s, height: s)
-                let x = 8 + s + 8
+                // The + stays small, centred where the rows' (bigger) icons sit, so "Add App" lines up with
+                // the app names.
+                let s: CGFloat = compact ? 16 : 20, slot: CGFloat = compact ? 20 : 26
+                iconView.frame = NSRect(x: iconOnly ? (bounds.width - s) / 2 : 8 + (slot - s) / 2, y: (h - s) / 2, width: s, height: s)
+                let x = 8 + slot + 8
                 label.frame = NSRect(x: x, y: (h - lh) / 2, width: max(0, bounds.width - x - 8), height: lh)
             } else if vertical {
                 label.frame = NSRect(x: 8, y: (h - lh) / 2, width: max(0, bounds.width - 16), height: lh)
@@ -639,7 +647,9 @@ final class TabView: NSView, NSViewToolTipOwner {
             }
             return
         }
-        let s: CGFloat = vertical ? (compact ? 16 : 20) : (h >= 22 ? 16 : 14)
+        // Sidebar rows: a 26 pt icon (20 compact) next to the name. Icons only: the icon fills most of the row
+        // (≈38 × 40), not just the middle.
+        let s: CGFloat = vertical ? (iconOnly ? min(bounds.width, h) - (compact ? 8 : 10) : (compact ? 20 : 26)) : (h >= 22 ? 16 : 14)
         subLabel.isHidden = true
         if iconOnly {
             iconView.frame = NSRect(x: (bounds.width - s) / 2, y: (h - s) / 2, width: s, height: s)
@@ -650,7 +660,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             let n = buttons.count
             let reserve: CGFloat = buttonsShown && n > 0 ? CGFloat(n) * 18 + 6 : 8
             let w = max(0, bounds.width - x - reserve)
-            if vertical, let sub = state.subtitle, !sub.isEmpty {
+            if vertical, showsSubtitle, let sub = state.subtitle, !sub.isEmpty {
                 // Name over the window's title, the pair centred in the row (rows are always this tall,
                 // so nothing shifts when a title comes or goes).
                 let sh = subLabel.intrinsicContentSize.height
@@ -704,7 +714,9 @@ final class TabView: NSView, NSViewToolTipOwner {
             for (i, button) in b.enumerated() { tips[addToolTip(buttonRect(i, of: b.count), owner: self, userData: nil)] = button.tip }
         }
         let full = state.subtitle.map { "\(title) — \($0)" } ?? title      // icons only: name and window title
-        if let t = state.tooltip ?? (iconOnly ? full : nil) { tips[addToolTip(rest, owner: self, userData: nil)] = t }
+        // Icons only, or a narrow sidebar with no room for the title: the tooltip has it.
+        let hidden = iconOnly || (vertical && !showsSubtitle && state.subtitle != nil)
+        if let t = state.tooltip ?? (hidden ? full : nil) { tips[addToolTip(rest, owner: self, userData: nil)] = t }
     }
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         tips[tag] ?? ""
@@ -1080,9 +1092,18 @@ final class TabBar: NSPanel {
         let avail = y - 8 - addH - gap
         if n > 0, n * (h + gap) > avail { h = max(compact ? 24 : 30, floor(avail / n - gap)) }
         rowH = h
+        // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
+        // outer edge, instead of stretching into a wide rectangle while the sidebar is dragged wider or
+        // narrower.
+        if iconOnly {
+            let w = min(rowW, sidebarIconsOnly - toOuter - toWindow)
+            if placement == .right { rowX += rowW - w }
+            rowW = w
+        }
         tabsTop = y
         for (i, t) in tabViews.enumerated() {
             t.iconOnly = iconOnly
+            t.showsSubtitle = a.width > sidebarMinTitles
             if t !== draggingTab { t.frame = slotFrame(i) }
         }
         plusView?.iconOnly = iconOnly
@@ -2004,6 +2025,10 @@ final class Huddle: NSObject, NSMenuDelegate {
             return
         }
         guard bid == g.activeBid else { return }
+        // A docked sidebar while the mouse is down: this may be the first moment of dragging the window's
+        // edge, before trackDrags has recognised it. Following the window here pushed the sidebar off the
+        // screen's edge until mouse-up. trackDrags and mouse-up (sidebarDragEnded) handle it instead.
+        if sidebarHeld(g) { return }
         g.frame = f
         if g.bar.isVisible {
             let live = clamped == f && Date() < g.liveUntil ? g.activeWID.flatMap(Screens.liveBounds) : nil
@@ -2195,6 +2220,12 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
     }
 
+    /// A docked sidebar stays where it is while the mouse is down on its group (the window's edge may be
+    /// dragged; see trackDrags). It's placed again on mouse-up.
+    private func sidebarHeld(_ g: TabGroup) -> Bool {
+        g.resizingSidebar || (g.docked && g.dragStart != nil && NSEvent.pressedMouseButtons != 0)
+    }
+
     /// Only the window's edge next to the sidebar moved (its other edges stayed put).
     private func isSidebarEdgeDrag(_ g: TabGroup, from s: CGRect, to l: CGRect) -> Bool {
         let left = g.placement == .left
@@ -2364,7 +2395,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         // offset, which macOS also applies to the bar (it's on the same Space), so following it made
         // the bar trail behind the window and pop in at the end.
         let live = Date() < g.liveUntil ? Self.liveUnion(wids) : nil
-        if g.resizingSidebar { return }        // the sidebar is following the window's edge (trackDrags)
+        if sidebarHeld(g) { return }           // the sidebar may be following the window's edge (trackDrags)
         // About to float over the window (a split just showed in a sidebar group): hide it first, then move
         // it and stack it above, so it never shows on top of the windows by surprise.
         if g.autoHides, !g.revealed, bar.revealed { bar.setRevealed(false, animated: false) }
@@ -3314,14 +3345,6 @@ final class Huddle: NSObject, NSMenuDelegate {
             addSplitItems(m, g, for: bid)
         }
         m.addItem(.separator())
-        let position = NSMenu()
-        for (p, title) in [(TabPlacement.top, "Top"), (.left, "Left"), (.right, "Right")] {
-            position.addItem(ActionItem(title, state: g.placement == p ? .on : .off) { [weak g] in
-                if let g { Huddle.shared.setPlacement(g, p) }
-            })
-        }
-        m.addItem(submenuItem("Tab Position", position))
-        m.addItem(.separator())
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
         m.addItem(ActionItem(g.title == nil ? "Name Group…" : "Rename…") { [weak g] in if let g { Huddle.shared.rename(g) } })
         m.addItem(submenuItem("Add App", addMenu(g)))
@@ -3394,6 +3417,22 @@ final class Huddle: NSObject, NSMenuDelegate {
         barMenu.addItem(ActionItem("Animate Tab Switching", state: Prefs.animateTabs ? .on : .off) {
             Prefs.animateTabs.toggle()
         })
+        // Tab Position: Top / Left / Right for the current group (the one holding the app you were using).
+        if !groups.isEmpty {
+            barMenu.addItem(.separator())
+            let position = NSMenu()
+            if let fg = frontBid.flatMap({ group(containing: $0) }) {
+                position.addItem(disabledItem(fg.name))
+                for (p, title) in [(TabPlacement.top, "Top"), (.left, "Left"), (.right, "Right")] {
+                    position.addItem(ActionItem(title, state: fg.placement == p ? .on : .off) { [weak fg] in
+                        if let fg { Huddle.shared.setPlacement(fg, p) }
+                    })
+                }
+            } else {
+                position.addItem(disabledItem("Click a grouped app first"))
+            }
+            barMenu.addItem(submenuItem("Tab Position", position))
+        }
         menu.addItem(submenuItem("Tab Bar", barMenu))
         menu.addItem(disabledItem("⌘J / ⌘K: previous / next tab"))
         let enabled = SMAppService.mainApp.status == .enabled
