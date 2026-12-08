@@ -444,6 +444,52 @@ final class BadgeView: NSView {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+/// One of the sidebar's three width buttons (icons only, names, names and titles). Like everything on the
+/// bar, clicking it mustn't bring the bar to the front (see `BarContent`).
+final class SidebarSizeButton: NSView {
+    let width: CGFloat
+    var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
+    var onClick: ((CGFloat) -> Void)?
+    private let symbol: String
+    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+
+    init(symbol: String, width: CGFloat, tip: String) {
+        self.symbol = symbol
+        self.width = width
+        super.init(frame: .zero)
+        toolTip = tip
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+    override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?(width) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if selected || hovering {
+            NSColor.labelColor.withAlphaComponent(selected ? 0.18 : 0.08).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
+        }
+        let color: NSColor = selected ? .labelColor : .secondaryLabelColor
+        let config = NSImage.SymbolConfiguration(pointSize: Prefs.style == .compact ? 11 : 12, weight: .medium)
+            .applying(.init(paletteColors: [color]))
+        guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?.withSymbolConfiguration(config) else { return }
+        let sz = img.size
+        img.draw(in: NSRect(x: ((bounds.width - sz.width) / 2).rounded(), y: ((bounds.height - sz.height) / 2).rounded(),
+                            width: sz.width, height: sz.height))
+    }
+}
+
 /// The icons-only sidebar's strip: reports the pointer entering or moving over it (to expand the sidebar)
 /// without taking any clicks.
 final class HoverZone: NSView {
@@ -869,6 +915,13 @@ final class TabBar: NSPanel {
     // the glass is then `hoverW` wide and the panel floats above the window.
     private let hoverZone = HoverZone()
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
+    /// At the sidebar's bottom: set its width to icons only, the narrowest with names, or the narrowest with
+    /// window titles. Stacked in the icons-only strip, side by side otherwise.
+    private let sizeButtons = [
+        SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
+        SidebarSizeButton(symbol: "list.bullet", width: sidebarMinNamed, tip: "Names"),
+        SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
+    ]
     private var expanding = false
     private var hoverW: CGFloat = 0
     private var expandTarget: CGFloat = 0
@@ -928,6 +981,14 @@ final class TabBar: NSPanel {
         nameDivider.color = NSColor.labelColor.withAlphaComponent(0.15)
         nameDivider.isHidden = true
         container.addSubview(nameDivider)
+        for b in sizeButtons {
+            b.isHidden = true
+            b.onClick = { [weak self] w in
+                guard let g = self?.group else { return }
+                Huddle.shared.setSidebarWidth(g, w)
+            }
+            container.addSubview(b)
+        }
         container.autoresizingMask = [.width, .height]
         // The current tab: a clearly lighter fill with a faint edge, so it stands out from the others.
         highlight.color = NSColor.labelColor.withAlphaComponent(0.24)
@@ -1111,6 +1172,7 @@ final class TabBar: NSPanel {
 
     private func layoutTabs() {
         container.frame = background.bounds
+        if !vertical { sizeButtons.forEach { $0.isHidden = true } }
         if vertical { layoutVertical() } else { layoutHorizontal() }
         if draggingTab == nil { placeHighlight(animated: false) }
         if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
@@ -1157,8 +1219,13 @@ final class TabBar: NSPanel {
         let n = CGFloat(tabViews.count)
         let addH: CGFloat = compact ? 26 : 30
         var h: CGFloat = compact ? 32 : 40
+        // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
+        // expanded, so the rows don't move), side by side otherwise.
+        let bs: CGFloat = compact ? 24 : 28, bGap: CGFloat = 2
+        let stacked = iconOnly || expanding
+        let footer = (stacked ? 3 * bs + 2 * bGap : bs) + 8
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
-        let avail = y - 8 - addH - gap
+        let avail = y - 8 - addH - gap - footer
         if n > 0, n * (h + gap) > avail { h = max(compact ? 24 : 30, floor(avail / n - gap)) }
         rowH = h
         // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
@@ -1173,7 +1240,7 @@ final class TabBar: NSPanel {
         for (i, t) in tabViews.enumerated() {
             t.iconOnly = iconOnly
             t.iconStrip = strip
-            t.showsSubtitle = a.width > sidebarMinTitles
+            t.showsSubtitle = a.width >= sidebarMinTitles
             if t !== draggingTab { t.frame = slotFrame(i) }
         }
         plusView?.iconOnly = iconOnly
@@ -1189,6 +1256,16 @@ final class TabBar: NSPanel {
             nameDivider.frame = NSRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
             nameView.isHidden = false
             nameView.frame = NSRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
+        }
+        let current = sideWidth < sidebarMinNamed ? 0 : sideWidth < sidebarMinTitles ? 1 : 2
+        let vertical = iconOnly
+        let rowLeft = vertical ? rowX + (rowW - bs) / 2 : rowX + (rowW - 3 * bs - 2 * bGap) / 2
+        for (i, b) in sizeButtons.enumerated() {
+            b.isHidden = false
+            b.selected = i == current
+            b.frame = vertical
+                ? NSRect(x: rowLeft, y: a.minY + 8 + CGFloat(2 - i) * (bs + bGap), width: bs, height: bs)
+                : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
         }
     }
 
@@ -3431,6 +3508,32 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         g.syncedFrame = nil
         g.bar.invalidate()
+        g.bar.needsOrder = true
+        save()
+        refreshAll()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.syncHiddenFrames() }
+    }
+
+    /// The sidebar's width buttons: the sidebar's outer edge stays put and the window gives or takes the
+    /// difference (a docked sidebar), like dragging its edge. A floating sidebar just changes width.
+    func setSidebarWidth(_ g: TabGroup, _ w: CGFloat) {
+        guard g.placement.isSide, w != g.sidebarWidth else { return }
+        if let f = g.frame {
+            let o = g.footprint(of: f)
+            g.sidebarWidth = w
+            let n = Screens.roomForBar(g.frame(inFootprint: o), g.room)
+            g.frame = n
+            if g.isSplitShowing {
+                layoutPair(g, g.watches.mapValues(\.window))
+            } else if let bid = g.activeBid, let a = Apps.running(bid), !a.isHidden,
+                      let win = window(g, bid, pid: a.processIdentifier) {
+                AX.setFrame(win, n)
+                g.frame = AX.frame(win) ?? n
+            }
+        } else {
+            g.sidebarWidth = w
+        }
+        g.syncedFrame = nil
         g.bar.needsOrder = true
         save()
         refreshAll()
