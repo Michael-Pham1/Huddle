@@ -88,6 +88,8 @@ let sidebarMinTitles: CGFloat = 160
 /// corner fill). The part past the sidebar's width sits behind the window, so widening the sidebar by
 /// dragging the window's edge reveals glass that's already there.
 let sidebarReach: CGFloat = sidebarMax + 40
+/// An icons-only sidebar grows to this width, over the window, while the pointer rests on it.
+let sidebarExpanded: CGFloat = 200
 
 /// Space kept free next to a group's window for its tabs (above it, or beside it for a sidebar).
 struct Room: Equatable {
@@ -442,6 +444,22 @@ final class BadgeView: NSView {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
+/// The icons-only sidebar's strip: reports the pointer entering or moving over it (to expand the sidebar)
+/// without taking any clicks.
+final class HoverZone: NSView {
+    var onHover: (() -> Void)?
+    var onExit: (() -> Void)?
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { onHover?() }
+    override func mouseMoved(with event: NSEvent) { onHover?() }
+    override func mouseExited(with event: NSEvent) { onExit?() }
+}
+
 /// Clicking a window normally brings it to the front. For the tab bar that would put its corner-fill
 /// strip over the top of the app window until the next refresh (a flicker just below the tabs), so
 /// every view on the bar asks AppKit not to reorder the bar when clicked.
@@ -489,10 +507,17 @@ final class TabView: NSView, NSViewToolTipOwner {
     var showsSubtitle = true {
         didSet { if showsSubtitle != oldValue { needsLayout = true } }
     }
+    /// Sidebar expanded on hover: the icon keeps the size and spot it has in the icons-only strip (this
+    /// wide), and the name follows it, so the row only grows sideways. 0 = normal layout.
+    var iconStrip: CGFloat = 0 { didSet { if iconStrip != oldValue { needsLayout = true } } }
     var iconOnly = false {
         didSet {
             guard iconOnly != oldValue else { return }
             label.isHidden = iconOnly
+            // Rows get buttons only with names showing: drop them for icons, and start the delay over when
+            // a row under a resting pointer gets its name (the sidebar expanding on hover, or a resize).
+            if iconOnly { buttonTimer?.invalidate(); buttonTimer = nil; buttonsShown = false; hoveredButton = nil }
+            else if hovering { hoverBegan() }
             needsLayout = true
             needsDisplay = true
         }
@@ -637,8 +662,10 @@ final class TabView: NSView, NSViewToolTipOwner {
                 // The + stays small, centred where the rows' (bigger) icons sit, so "Add App" lines up with
                 // the app names.
                 let s: CGFloat = compact ? 16 : 20, slot: CGFloat = compact ? 20 : 26
-                iconView.frame = NSRect(x: iconOnly ? (bounds.width - s) / 2 : 8 + (slot - s) / 2, y: (h - s) / 2, width: s, height: s)
-                let x = 8 + slot + 8
+                let strip = iconStrip > 0 && !iconOnly
+                iconView.frame = NSRect(x: iconOnly ? (bounds.width - s) / 2 : strip ? (iconStrip - s) / 2 : 8 + (slot - s) / 2,
+                                        y: (h - s) / 2, width: s, height: s)
+                let x = strip ? iconStrip + 4 : 8 + slot + 8
                 label.frame = NSRect(x: x, y: (h - lh) / 2, width: max(0, bounds.width - x - 8), height: lh)
             } else if vertical {
                 label.frame = NSRect(x: 8, y: (h - lh) / 2, width: max(0, bounds.width - 16), height: lh)
@@ -649,14 +676,16 @@ final class TabView: NSView, NSViewToolTipOwner {
         }
         // Sidebar rows: a 26 pt icon (20 compact) next to the name. Icons only: the icon fills most of the row
         // (≈38 × 40), not just the middle.
-        let s: CGFloat = vertical ? (iconOnly ? min(bounds.width, h) - (compact ? 8 : 10) : (compact ? 20 : 26)) : (h >= 22 ? 16 : 14)
+        let strip = vertical && iconStrip > 0 && !iconOnly
+        let s: CGFloat = vertical ? (iconOnly ? min(bounds.width, h) - (compact ? 8 : 10)
+                                   : strip ? min(iconStrip, h) - (compact ? 8 : 10) : (compact ? 20 : 26)) : (h >= 22 ? 16 : 14)
         subLabel.isHidden = true
         if iconOnly {
             iconView.frame = NSRect(x: (bounds.width - s) / 2, y: (h - s) / 2, width: s, height: s)
         } else {
-            let ix: CGFloat = vertical ? 8 : 10
+            let ix: CGFloat = strip ? (iconStrip - s) / 2 : vertical ? 8 : 10
             iconView.frame = NSRect(x: ix, y: (h - s) / 2, width: s, height: s)
-            let x = ix + s + (vertical ? 8 : 6)
+            let x = strip ? iconStrip + 4 : ix + s + (vertical ? 8 : 6)
             let n = buttons.count
             let reserve: CGFloat = buttonsShown && n > 0 ? CGFloat(n) * 18 + 6 : 8
             let w = max(0, bounds.width - x - reserve)
@@ -747,6 +776,15 @@ final class TabView: NSView, NSViewToolTipOwner {
         RunLoop.main.add(t, forMode: .common)
         buttonTimer = t
     }
+    /// The sidebar finished expanding under the pointer, which already rested on this row for the expand
+    /// delay: its buttons show now rather than after another delay.
+    func showButtonsNow() {
+        guard hovering, !buttonsShown, !buttons.isEmpty, let w = window else { return }
+        buttonTimer?.invalidate()
+        buttonTimer = nil
+        buttonsShown = true
+        hoveredButton = button(at: w.mouseLocationOutsideOfEventStream)
+    }
     private func hoverEnded() {
         buttonTimer?.invalidate()
         buttonTimer = nil
@@ -826,6 +864,23 @@ final class TabBar: NSPanel {
     private var glassShown = NSRect.zero
     private var glassHidden = NSRect.zero
     private(set) var revealed = true
+    // Hover to expand: an icons-only sidebar grows to `sidebarExpanded` over the window while the pointer
+    // rests on it. `expanding` = laid out for it (from the first frame out to the last frame back in);
+    // the glass is then `hoverW` wide and the panel floats above the window.
+    private let hoverZone = HoverZone()
+    private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
+    private var expanding = false
+    private var hoverW: CGFloat = 0
+    private var expandTarget: CGFloat = 0
+    private var animFrom: CGFloat = 0
+    private var animStart: CFTimeInterval = 0
+    private var expandLink: CADisplayLink?
+    private var expandWork: DispatchWorkItem?
+    private var outsideSince: CFTimeInterval?
+    private var docked = false
+    private var lastWindowFrame: CGRect?
+    /// The width the sidebar shows at: its own, or wider while expanded on hover.
+    private var shownWidth: CGFloat { expanding ? max(sideWidth, hoverW) : sideWidth }
 
     init() {
         if #available(macOS 26.0, *) {
@@ -863,6 +918,16 @@ final class TabBar: NSPanel {
         hint.radius = 1.5
         hint.alphaValue = 0
         root.addSubview(hint)
+        hoverZone.onHover = { [weak self] in self?.hoverBegan() }
+        hoverZone.onExit = { [weak self] in
+            guard let self, !self.expanding else { return }
+            self.expandWork?.cancel()
+            self.expandWork = nil       // left as a cancelled item, it blocked every later hover
+        }
+        root.addSubview(hoverZone)
+        nameDivider.color = NSColor.labelColor.withAlphaComponent(0.15)
+        nameDivider.isHidden = true
+        container.addSubview(nameDivider)
         container.autoresizingMask = [.width, .height]
         // The current tab: a clearly lighter fill with a faint edge, so it stands out from the others.
         highlight.color = NSColor.labelColor.withAlphaComponent(0.24)
@@ -1054,6 +1119,7 @@ final class TabBar: NSPanel {
     /// While the window's edge next to the sidebar is dragged: re-lays out the rows for `w` without
     /// moving the panel (its glass already reaches on behind the window).
     func setLiveWidth(_ w: CGFloat) {
+        collapseNow()
         guard placement.isSide, abs(w - sideWidth) >= 0.5 else { return }
         sideWidth = w
         layoutTabs()
@@ -1063,7 +1129,7 @@ final class TabBar: NSPanel {
     /// of the panel is behind the window.
     private func sideArea() -> NSRect {
         let b = container.bounds
-        let w = min(sideWidth, b.width)
+        let w = min(shownWidth, b.width)
         return NSRect(x: placement == .right ? b.width - w : 0, y: 0, width: w, height: b.height)
     }
 
@@ -1076,10 +1142,13 @@ final class TabBar: NSPanel {
         let toWindow: CGFloat = 8, toOuter: CGFloat = 6
         rowX = a.minX + (placement == .left ? toOuter : toWindow)
         rowW = max(20, a.width - toOuter - toWindow)
+        // Expanded on hover, the rows keep the icons-only strip's spots and sizes and just grow sideways:
+        // no group name pushing them down, icons where they were.
+        let strip = expanding ? sidebarIconsOnly - toOuter - toWindow : 0
         var y = a.maxY - 8
         if let nameView {
-            nameView.isHidden = iconOnly
-            if !iconOnly {
+            nameView.isHidden = iconOnly || expanding
+            if !iconOnly && !expanding {
                 let h: CGFloat = compact ? 24 : 28
                 nameView.frame = NSRect(x: rowX, y: y - h, width: rowW, height: h)
                 y -= h + 4
@@ -1103,11 +1172,24 @@ final class TabBar: NSPanel {
         tabsTop = y
         for (i, t) in tabViews.enumerated() {
             t.iconOnly = iconOnly
+            t.iconStrip = strip
             t.showsSubtitle = a.width > sidebarMinTitles
             if t !== draggingTab { t.frame = slotFrame(i) }
         }
         plusView?.iconOnly = iconOnly
-        plusView?.frame = NSRect(x: rowX, y: y - n * (h + gap) - addH, width: rowW, height: addH)
+        plusView?.iconStrip = strip
+        let plusY = y - n * (h + gap) - addH
+        plusView?.frame = NSRect(x: rowX, y: plusY, width: rowW, height: addH)
+        // Expanded on hover: the group's name goes under the last row, below a thin line, so the rows above
+        // stay where they are in the strip.
+        let nameBelow = expanding && !iconOnly && nameView != nil
+        nameDivider.isHidden = !nameBelow
+        if nameBelow, let nameView {
+            let nh: CGFloat = compact ? 24 : 28
+            nameDivider.frame = NSRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
+            nameView.isHidden = false
+            nameView.frame = NSRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
+        }
     }
 
     private func layoutHorizontal() {
@@ -1248,6 +1330,7 @@ final class TabBar: NSPanel {
 
     func setDropTarget(_ appName: String?) {
         if let appName {
+            collapseNow()
             if dropOverlay == nil {
                 let o = FillView()
                 o.color = NSColor.controlAccentColor.withAlphaComponent(0.22)
@@ -1291,6 +1374,10 @@ final class TabBar: NSPanel {
         let widthChanged = sideWidth != g.sidebarWidth
         placement = g.placement
         sideWidth = g.sidebarWidth
+        lastWindowFrame = windowFrame
+        docked = placement.isSide && !g.autoHides
+        if expanding && (!placement.isSide || sideWidth >= sidebarMinNamed) { collapseNow() }
+        let sw = shownWidth
         let ax: CGRect                    // the panel, AX coordinates
         let overlay: Bool
         let radius: CGFloat
@@ -1301,7 +1388,9 @@ final class TabBar: NSPanel {
                         y: windowFrame.minY, width: sideWidth + behind, height: windowFrame.height)
             overlay = false
             radius = 12
-            shown = NSRect(origin: .zero, size: ax.size)
+            // Expanding on hover: just the sidebar's glass, growing from its outer edge over the window.
+            shown = expanding ? NSRect(x: placement == .left ? 0 : ax.width - sw, y: 0, width: sw, height: ax.height)
+                              : NSRect(origin: .zero, size: ax.size)
             hidden = shown
         } else if placement.isSide {
             // Floating over the window's edge (Auto-Hide, or a split showing), flush with the window's top,
@@ -1309,12 +1398,12 @@ final class TabBar: NSPanel {
             // sidebar's outer edge was), so the rows don't shift when it switches. The panel reaches from
             // the window's edge to the card's far edge, so a slide comes out of the window's edge.
             let inset: CGFloat = 0
-            let w = sideWidth + inset
+            let w = sw + inset
             ax = CGRect(x: placement == .left ? windowFrame.minX : windowFrame.maxX - w, y: windowFrame.minY + inset,
                         width: w, height: max(100, windowFrame.height - 2 * inset))
             overlay = true
             radius = 12
-            shown = NSRect(x: placement == .left ? inset : 0, y: 0, width: sideWidth, height: ax.height)
+            shown = NSRect(x: placement == .left ? inset : 0, y: 0, width: sw, height: ax.height)
             // Parked 8 pt past the panel's edge: the glass draws a rim just outside its bounds, which
             // otherwise showed as a 1 px dark line on the window's edge.
             hidden = shown.offsetBy(dx: placement == .left ? -(w + 8) : w + 8, dy: 0)
@@ -1341,6 +1430,9 @@ final class TabBar: NSPanel {
             overlayMode = overlay
             setCornerRadius(radius)
         }
+        // The icons-only strip (where hovering expands it): the sidebar's own width at its outer edge.
+        hoverZone.frame = placement.isSide && sideWidth < sidebarMinNamed
+            ? NSRect(x: placement == .left ? 0 : ax.width - sideWidth, y: 0, width: sideWidth, height: ax.height) : .zero
         let r = Screens.flip(ax)
         let resized = frame.size != r.size
         if resized { setFrame(r, display: true) } else if frame.origin != r.origin { setFrameOrigin(r.origin) }
@@ -1354,7 +1446,102 @@ final class TabBar: NSPanel {
             layoutTabs()
             updateHint(animated: false)
         }
-        return overlay
+        return overlay || expanding
+    }
+
+    // MARK: Hover to expand
+
+    private var canExpand: Bool {
+        guard placement.isSide, sideWidth < sidebarMinNamed, isVisible, revealed, alphaValue == 1, background.alphaValue == 1,
+              !ignoresMouseEvents, draggingTab == nil, dropOverlay == nil, NSEvent.pressedMouseButtons == 0,
+              lastWindowFrame != nil, let g = group, !g.dragging, !g.resizingSidebar else { return false }
+        return true
+    }
+
+    private func pointer(in r: NSRect) -> Bool {
+        convertToScreen(root.convert(r, to: nil)).contains(NSEvent.mouseLocation)
+    }
+
+    /// The pointer is on the icons-only strip: expand once it has rested there for 0.75 s.
+    private func hoverBegan() {
+        guard !expanding || expandTarget < sidebarExpanded else { return }
+        if expanding { animate(to: sidebarExpanded); return }      // back over it while it collapses
+        if expandWork?.isCancelled == true { expandWork = nil }
+        guard expandWork == nil, canExpand else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.expandWork = nil
+            guard self.canExpand, self.pointer(in: self.hoverZone.frame) else { return }
+            self.expand()
+        }
+        expandWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
+    }
+
+    private func expand() {
+        guard !expanding, let f = lastWindowFrame, let g = group else { return }
+        // Shrink a docked sidebar's glass to its strip first (the rest is behind the window anyway), then
+        // float the panel above the window, so nothing shows over the window until the glass grows.
+        expanding = true
+        hoverW = sideWidth
+        outsideSince = nil
+        position(for: f, g)
+        level = .floating
+        orderFrontRegardless()
+        animate(to: sidebarExpanded)
+    }
+
+    private func animate(to w: CGFloat) {
+        animFrom = hoverW
+        expandTarget = w
+        animStart = CACurrentMediaTime()
+        if expandLink == nil {
+            let link = root.displayLink(target: self, selector: #selector(expandTick))
+            link.add(to: .main, forMode: .common)
+            expandLink = link
+        }
+    }
+
+    @objc private func expandTick() {
+        guard expanding, let f = lastWindowFrame, let g = group else { collapseNow(); return }
+        if g.dragging || g.resizingSidebar || !isVisible || !revealed || dropOverlay != nil { collapseNow(); return }
+        let now = CACurrentMediaTime()
+        // Collapse once the pointer has been off the glass for 0.15 s, but not mid-click, mid-drag or
+        // while one of its menus is open.
+        let busy = NSEvent.pressedMouseButtons != 0 || draggingTab != nil || RunLoop.current.currentMode == .eventTracking
+        if pointer(in: background.frame.insetBy(dx: -2, dy: -2)) || busy {
+            outsideSince = nil
+        } else if expandTarget > sideWidth {
+            if outsideSince == nil { outsideSince = now }
+            if now - outsideSince! >= 0.15 { animate(to: sideWidth) }
+        }
+        let t = min(1, (now - animStart) / 0.18)
+        let e = 1 - pow(1 - t, 3)                    // ease out
+        let w = (animFrom + (expandTarget - animFrom) * e).rounded()
+        if w != hoverW { hoverW = w; position(for: f, g) }
+        if t >= 1 && expandTarget <= sideWidth { collapseNow(); return }
+        if t >= 1 && animFrom != expandTarget {
+            animFrom = expandTarget                  // done growing: once
+            tabViews.first { pointer(in: $0.convert($0.bounds, to: root)) }?.showButtonsNow()
+        }
+    }
+
+    /// Back to the plain icons-only strip, at once: stacked behind the window again (a docked sidebar),
+    /// then its glass reaches on behind the window as before.
+    private func collapseNow() {
+        expandWork?.cancel()
+        expandWork = nil
+        expandLink?.invalidate()
+        expandLink = nil
+        guard expanding else { return }
+        expanding = false
+        hoverW = 0
+        if level == .floating && dropOverlay == nil {
+            level = .normal
+            if docked, isVisible, let wid = group?.activeWID { order(.below, relativeTo: Int(wid)) }
+        }
+        needsOrder = true
+        if let f = lastWindowFrame, let g = group { position(for: f, g) }
     }
 
     /// Slide applies to a bar floating over its window; a docked bar always fades.
@@ -1413,6 +1600,7 @@ final class TabBar: NSPanel {
         }
     }
     func hide() {
+        collapseNow()
         if isVisible { orderOut(nil) }
         needsOrder = true
     }
