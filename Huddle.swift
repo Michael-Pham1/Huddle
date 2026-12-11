@@ -35,7 +35,8 @@ enum RevealStyle: String { case fade, slide }
 
 enum Prefs {
     static var style: BarStyle {
-        get { BarStyle(rawValue: UserDefaults.standard.string(forKey: "barStyle") ?? "") ?? .standard }
+        // Standard only now (the owner dropped Compact from the menu); a saved "compact" is ignored.
+        get { .standard }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "barStyle") }
     }
     /// The bar floats over the window's top edge and only shows when the pointer touches it.
@@ -89,7 +90,10 @@ let sidebarMinTitles: CGFloat = 160
 /// dragging the window's edge reveals glass that's already there.
 let sidebarReach: CGFloat = sidebarMax + 40
 /// An icons-only sidebar grows to this width, over the window, while the pointer rests on it.
-let sidebarExpanded: CGFloat = sidebarMinTitles
+/// That's the titles width plus a column for the tab buttons (⏻ × ↗, 18 pt each), so they sit beside the
+/// names and titles instead of over them.
+let tabButtonColumn: CGFloat = 3 * 18 + 6
+let sidebarExpanded: CGFloat = sidebarMinTitles + tabButtonColumn
 
 /// Space kept free next to a group's window for its tabs (above it, or beside it for a sidebar).
 struct Room: Equatable {
@@ -746,7 +750,9 @@ final class TabView: NSView, NSViewToolTipOwner {
             iconView.frame = NSRect(x: ix, y: (h - s) / 2, width: s, height: s)
             let x = strip ? iconStrip + 4 : ix + s + (vertical ? 8 : 6)
             let n = buttons.count
-            let reserve: CGFloat = buttonsShown && n > 0 ? CGFloat(n) * 18 + 6 : 8
+            // Expanded on hover: the buttons have their own column, so the name and title never shift or
+            // get covered when they appear.
+            let reserve: CGFloat = strip ? tabButtonColumn : buttonsShown && n > 0 ? CGFloat(n) * 18 + 6 : 8
             let w = max(0, bounds.width - x - reserve)
             if vertical, showsSubtitle, let sub = state.subtitle, !sub.isEmpty {
                 // Name over the window's title, the pair centred in the row (rows are always this tall,
@@ -825,7 +831,7 @@ final class TabView: NSView, NSViewToolTipOwner {
 
     private func hoverBegan() {
         hovering = true
-        guard !buttonsShown, buttonTimer == nil, !buttons.isEmpty else { return }
+        guard !buttonsPinned, !buttonsShown, buttonTimer == nil, !buttons.isEmpty else { return }
         let t = Timer(timeInterval: Self.buttonDelay, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.buttonTimer = nil
@@ -836,20 +842,22 @@ final class TabView: NSView, NSViewToolTipOwner {
         RunLoop.main.add(t, forMode: .common)
         buttonTimer = t
     }
-    /// The sidebar finished expanding under the pointer, which already rested on this row for the expand
-    /// delay: its buttons show now rather than after another delay.
-    func showButtonsNow() {
-        guard hovering, !buttonsShown, !buttons.isEmpty, let w = window else { return }
-        buttonTimer?.invalidate()
-        buttonTimer = nil
-        buttonsShown = true
-        hoveredButton = button(at: w.mouseLocationOutsideOfEventStream)
+    /// The sidebar is expanded on hover: every row shows its buttons, with no delay (you already rested
+    /// on the strip to expand it), in their own column.
+    var buttonsPinned = false {
+        didSet {
+            guard buttonsPinned != oldValue else { return }
+            buttonTimer?.invalidate()
+            buttonTimer = nil
+            buttonsShown = buttonsPinned
+            hoveredButton = buttonsPinned && hovering ? window.flatMap { button(at: $0.mouseLocationOutsideOfEventStream) } : nil
+        }
     }
     private func hoverEnded() {
         buttonTimer?.invalidate()
         buttonTimer = nil
         hovering = false
-        buttonsShown = false
+        if !buttonsPinned { buttonsShown = false }
         hoveredButton = nil
     }
 
@@ -1604,6 +1612,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }
 
     private func animate(to w: CGFloat) {
+        if w < sidebarExpanded { tabViews.forEach { $0.buttonsPinned = false } }   // collapsing: buttons go first
         animFrom = hoverW
         expandTarget = w
         animStart = CACurrentMediaTime()
@@ -1635,7 +1644,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         if t >= 1 && expandTarget <= sideWidth { collapseNow(); return }
         if t >= 1 && animFrom != expandTarget {
             animFrom = expandTarget                  // done growing: once
-            tabViews.first { pointer(in: $0.convert($0.bounds, to: root)) }?.showButtonsNow()
+            tabViews.forEach { $0.buttonsPinned = true }
         }
     }
 
@@ -1646,6 +1655,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         expandWork = nil
         expandLink?.invalidate()
         expandLink = nil
+        tabViews.forEach { $0.buttonsPinned = false }
         guard expanding else { return }
         expanding = false
         hoverW = 0
@@ -3816,45 +3826,40 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        // Tab Bar (the owner's order and names): Tab Location, the tab-switch animation toggle, then
+        // Vertical Tab Properties (Auto-Hide and how it reveals).
         let barMenu = NSMenu()
-        barMenu.addItem(ActionItem("Standard", state: Prefs.style == .standard ? .on : .off) {
-            Prefs.style = .standard; Huddle.shared.applyBarSettings()
-        })
-        barMenu.addItem(ActionItem("Compact", state: Prefs.style == .compact ? .on : .off) {
-            Prefs.style = .compact; Huddle.shared.applyBarSettings()
-        })
-        barMenu.addItem(.separator())
-        barMenu.addItem(ActionItem("Auto-Hide", state: Prefs.autoHide ? .on : .off) {
-            let was = Prefs.autoHide
-            Prefs.autoHide.toggle()
-            Huddle.shared.applyBarSettings(autoHideWas: was)
-        })
-        barMenu.addItem(ActionItem("Fade", state: Prefs.revealStyle == .fade ? .on : .off) {
-            Prefs.revealStyle = .fade; Huddle.shared.applyBarSettings()
-        })
-        barMenu.addItem(ActionItem("Slide", state: Prefs.revealStyle == .slide ? .on : .off) {
-            Prefs.revealStyle = .slide; Huddle.shared.applyBarSettings()
-        })
-        barMenu.addItem(.separator())
-        barMenu.addItem(ActionItem("Animate Tab Switching", state: Prefs.animateTabs ? .on : .off) {
-            Prefs.animateTabs.toggle()
-        })
-        // Tab Position: Top / Left / Right for the current group (the one holding the app you were using).
         if !groups.isEmpty {
-            // Right in the Tab Bar menu, under a heading naming the group they apply to.
-            barMenu.addItem(.separator())
             if let fg = frontBid.flatMap({ group(containing: $0) }) {
-                barMenu.addItem(.sectionHeader(title: "Tab Position for \(fg.name)"))
+                barMenu.addItem(.sectionHeader(title: "Tab Location"))
                 for (p, title) in [(TabPlacement.top, "Top"), (.left, "Left"), (.right, "Right")] {
                     barMenu.addItem(ActionItem(title, state: fg.placement == p ? .on : .off) { [weak fg] in
                         if let fg { Huddle.shared.setPlacement(fg, p) }
                     })
                 }
             } else {
-                barMenu.addItem(.sectionHeader(title: "Tab Position"))
+                barMenu.addItem(.sectionHeader(title: "Tab Location"))
                 barMenu.addItem(disabledItem("Click a grouped app first"))
             }
+            barMenu.addItem(.separator())
         }
+        // The tab-switch animation: one toggle, no heading needed.
+        barMenu.addItem(ActionItem("Animate Tab Switching", state: Prefs.animateTabs ? .on : .off) {
+            Prefs.animateTabs.toggle()
+        })
+        barMenu.addItem(.separator())
+        barMenu.addItem(.sectionHeader(title: "Vertical Tab Properties"))
+        barMenu.addItem(ActionItem("Auto-Hide", state: Prefs.autoHide ? .on : .off) {
+            let was = Prefs.autoHide
+            Prefs.autoHide.toggle()
+            Huddle.shared.applyBarSettings(autoHideWas: was)
+        })
+        barMenu.addItem(ActionItem("Fade In", state: Prefs.revealStyle == .fade ? .on : .off) {
+            Prefs.revealStyle = .fade; Huddle.shared.applyBarSettings()
+        })
+        barMenu.addItem(ActionItem("Slide In", state: Prefs.revealStyle == .slide ? .on : .off) {
+            Prefs.revealStyle = .slide; Huddle.shared.applyBarSettings()
+        })
         menu.addItem(submenuItem("Tab Bar", barMenu))
         let enabled = SMAppService.mainApp.status == .enabled
         menu.addItem(ActionItem("Open at Login", state: enabled ? .on : .off) {
