@@ -32,6 +32,8 @@ enum TabPlacement: String {
 
 /// How a hidden bar or sidebar appears with Auto-Hide on.
 enum RevealStyle: String { case fade, slide }
+/// What's behind the tabs: Liquid Glass, or a solid color you pick.
+enum BarBackground: String { case glass, color }
 
 enum Prefs {
     static var style: BarStyle {
@@ -53,6 +55,51 @@ enum Prefs {
         get { UserDefaults.standard.object(forKey: "animateTabs") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "animateTabs") }
     }
+    static var background: BarBackground {
+        get { BarBackground(rawValue: UserDefaults.standard.string(forKey: "barBackground") ?? "") ?? .glass }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "barBackground") }
+    }
+    /// The solid background's color as #RRGGBB, or #RRGGBBAA when it's see-through.
+    static var backgroundHex: String {
+        get { UserDefaults.standard.string(forKey: "barColor") ?? "#1E1E1E" }
+        set { UserDefaults.standard.set(newValue, forKey: "barColor") }
+    }
+}
+
+extension NSColor {
+    /// "#RGB", "#RRGGBB" or "#RRGGBBAA" (the # is optional).
+    convenience init?(hex: String) {
+        var h = hex.trimmingCharacters(in: .whitespaces).uppercased()
+        if h.hasPrefix("#") { h.removeFirst() }
+        if h.count == 3 { h = h.map { "\($0)\($0)" }.joined() }
+        guard h.count == 6 || h.count == 8, let v = UInt64(h, radix: 16) else { return nil }
+        let a = h.count == 8 ? CGFloat(v & 0xFF) / 255 : 1
+        let rgb = h.count == 8 ? v >> 8 : v
+        self.init(srgbRed: CGFloat((rgb >> 16) & 0xFF) / 255, green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                  blue: CGFloat(rgb & 0xFF) / 255, alpha: a)
+    }
+    var hexString: String {
+        let c = usingColorSpace(.sRGB) ?? self
+        func b(_ x: CGFloat) -> Int { Int((max(0, min(1, x)) * 255).rounded()) }
+        var s = String(format: "#%02X%02X%02X", b(c.redComponent), b(c.greenComponent), b(c.blueComponent))
+        if c.alphaComponent < 0.999 { s += String(format: "%02X", b(c.alphaComponent)) }
+        return s
+    }
+    /// Dark enough that light text reads better on it.
+    var isDark: Bool {
+        let c = usingColorSpace(.sRGB) ?? self
+        return 0.299 * c.redComponent + 0.587 * c.greenComponent + 0.114 * c.blueComponent < 0.55
+    }
+}
+
+/// The bar's background when it's a solid color (Tab Bar → Tab Background → Color…).
+final class SolidBackground: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
 }
 
 /// The narrowest each app lets its window get, learned per bundle ID (split view never squeezes a
@@ -905,9 +952,9 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var activeBid: String?
     private var pair: [String] = []          // the group's split (left, right), if any
     private var pairLive = false             // both sides are on screen
-    private let background: NSView              // the glass; it can slide within the panel (Auto-Hide → Slide)
+    private var background: NSView              // the glass (or solid color); it can slide within the panel (Auto-Hide → Slide)
     private let root = BarContent()              // the panel's content: clear, holds the glass
-    private let container = BarContent()
+    private let container: BarContent
     private let highlight = FillView()
     private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
     private var nameView: TabView?
@@ -958,22 +1005,27 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
     private var shownWidth: CGFloat { expanding ? max(sideWidth, hoverW) : sideWidth }
 
-    init() {
+    private static func makeGlass(_ container: NSView, radius: CGFloat) -> NSView {
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView()          // native Liquid Glass
             glass.style = .regular
-            glass.cornerRadius = 12
+            glass.cornerRadius = radius
             glass.contentView = container
-            background = glass
-        } else {
-            let fx = NSVisualEffectView()
-            fx.material = .titlebar
-            fx.blendingMode = .behindWindow
-            fx.state = .active
-            fx.maskImage = TabBar.roundedMask(radius: 12)
-            fx.addSubview(container)
-            background = fx
+            return glass
         }
+        let fx = NSVisualEffectView()
+        fx.material = .titlebar
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.maskImage = TabBar.roundedMask(radius: radius)
+        fx.addSubview(container)
+        return fx
+    }
+
+    init() {
+        let c = BarContent()
+        container = c
+        background = Self.makeGlass(c, radius: 12)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: barHeight + cornerFill),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
@@ -1022,6 +1074,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         pairOutline.isHidden = true
         container.addSubview(pairOutline)
         container.addSubview(highlight)
+        if Prefs.background != .glass { applyBackground() }
     }
     /// Only while the group's name is being edited in place (it needs the keyboard). The panel stays
     /// non-activating, so the group's app stays the active app.
@@ -1047,7 +1100,31 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             glass.cornerRadius = r
         } else if let fx = background as? NSVisualEffectView {
             fx.maskImage = TabBar.roundedMask(radius: r)
+        } else {
+            background.layer?.cornerRadius = r
         }
+    }
+
+    /// Liquid Glass or a solid color (Prefs.background). Swaps the view behind the tabs in place, keeping
+    /// its frame and fade, and picks light or dark text to suit a solid color.
+    func applyBackground() {
+        let solid = Prefs.background == .color
+        let color = NSColor(hex: Prefs.backgroundHex) ?? NSColor(white: 0.12, alpha: 1)
+        if solid != (background is SolidBackground) {
+            let old = background
+            let new: NSView = solid ? SolidBackground() : Self.makeGlass(container, radius: cornerRadius)
+            if solid { new.addSubview(container) }
+            new.frame = old.frame
+            new.alphaValue = old.alphaValue
+            root.addSubview(new, positioned: .below, relativeTo: old)
+            old.removeFromSuperview()
+            background = new
+            container.frame = new.bounds
+            setCornerRadius(cornerRadius)
+        }
+        background.layer?.backgroundColor = solid ? color.cgColor : nil
+        appearance = solid ? NSAppearance(named: color.isDark ? .darkAqua : .aqua) : nil
+        layoutTabs()
     }
 
     // MARK: Content
@@ -3683,6 +3760,32 @@ final class Huddle: NSObject, NSMenuDelegate {
     // MARK: Tab bar settings
 
     /// `autoHideWas`: Auto-Hide's setting before this change, when it was just toggled.
+    func applyBackground() { for g in groups { g.bar.applyBackground() } }
+
+    /// Tab Background → Color…: switches to the solid color and opens the macOS Colors window (wheel,
+    /// palettes, and a hex field under Color Sliders → RGB). The bars follow every change as you pick.
+    func pickBackgroundColor() {
+        Prefs.background = .color
+        applyBackground()
+        let p = NSColorPanel.shared
+        p.setTarget(nil)
+        p.setAction(nil)
+        p.showsAlpha = true
+        p.mode = .RGB
+        p.color = NSColor(hex: Prefs.backgroundHex) ?? .black
+        p.isContinuous = true
+        p.setTarget(self)
+        p.setAction(#selector(backgroundColorPicked(_:)))
+        NSApp.activate()
+        p.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func backgroundColorPicked(_ p: NSColorPanel) {
+        Prefs.backgroundHex = p.color.hexString
+        Prefs.background = .color
+        applyBackground()
+    }
+
     private func applyBarSettings(autoHideWas: Bool? = nil) {
         for g in groups {
             g.bar.invalidate()
@@ -3859,6 +3962,14 @@ final class Huddle: NSObject, NSMenuDelegate {
         })
         barMenu.addItem(ActionItem("Slide In", state: Prefs.revealStyle == .slide ? .on : .off) {
             Prefs.revealStyle = .slide; Huddle.shared.applyBarSettings()
+        })
+        barMenu.addItem(.separator())
+        barMenu.addItem(.sectionHeader(title: "Tab Background"))
+        barMenu.addItem(ActionItem("Liquid Glass", state: Prefs.background == .glass ? .on : .off) {
+            Prefs.background = .glass; Huddle.shared.applyBackground()
+        })
+        barMenu.addItem(ActionItem("Color (\(Prefs.backgroundHex))…", state: Prefs.background == .color ? .on : .off) {
+            Huddle.shared.pickBackgroundColor()
         })
         menu.addItem(submenuItem("Tab Bar", barMenu))
         let enabled = SMAppService.mainApp.status == .enabled
