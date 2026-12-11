@@ -89,7 +89,7 @@ let sidebarMinTitles: CGFloat = 160
 /// dragging the window's edge reveals glass that's already there.
 let sidebarReach: CGFloat = sidebarMax + 40
 /// An icons-only sidebar grows to this width, over the window, while the pointer rests on it.
-let sidebarExpanded: CGFloat = 200
+let sidebarExpanded: CGFloat = sidebarMinTitles
 
 /// Space kept free next to a group's window for its tabs (above it, or beside it for a sidebar).
 struct Room: Equatable {
@@ -935,7 +935,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// window titles. Stacked in the icons-only strip, side by side otherwise.
     private let sizeButtons = [
         SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
-        SidebarSizeButton(symbol: "list.bullet", width: sidebarMinNamed, tip: "Names"),
         SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
     ]
     private var expanding = false
@@ -1248,7 +1247,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         // expanded, so the rows don't move), side by side otherwise.
         let bs: CGFloat = compact ? 24 : 28, bGap: CGFloat = 2
         let stacked = iconOnly || expanding
-        let footer = (stacked ? 3 * bs + 2 * bGap : bs) + 8
+        let nb = CGFloat(sizeButtons.count)
+        let footer = (stacked ? nb * bs + (nb - 1) * bGap : bs) + 8
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
         let avail = y - 8 - addH - gap - footer
         if n > 0, n * (h + gap) > avail { h = max(compact ? 24 : 30, floor(avail / n - gap)) }
@@ -1286,14 +1286,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         if let nameField {
             if let nameView, !nameView.isHidden { placeNameField(nameField, over: nameView) } else { endRename(save: true) }
         }
-        let current = sideWidth < sidebarMinNamed ? 0 : sideWidth < sidebarMinTitles ? 1 : 2
+        let current = sideWidth < sidebarMinTitles ? 0 : 1
         let vertical = iconOnly
-        let rowLeft = vertical ? rowX + (rowW - bs) / 2 : rowX + (rowW - 3 * bs - 2 * bGap) / 2
+        let k = CGFloat(sizeButtons.count)
+        let rowLeft = vertical ? rowX + (rowW - bs) / 2 : rowX + (rowW - k * bs - (k - 1) * bGap) / 2
         for (i, b) in sizeButtons.enumerated() {
             b.isHidden = false
             b.selected = i == current
             b.frame = vertical
-                ? NSRect(x: rowLeft, y: a.minY + 8 + CGFloat(2 - i) * (bs + bGap), width: bs, height: bs)
+                ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
                 : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
         }
     }
@@ -2632,7 +2633,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         } else {
             // Moved (or resized from another edge): the sidebar keeps its width if it still fits.
             let room = left ? e.minX - v.minX : v.maxX - e.maxX
-            newW = room >= oldW ? oldW : Self.snapWidth(max(0, room))
+            newW = room >= oldW ? oldW : room >= sidebarMinTitles ? sidebarMinTitles : sidebarIconsOnly
         }
         g.sidebarWidth = newW
         e = Screens.clampBelowBar(e, previous: s, room: g.room)      // e.g. squeezed past the icons-only strip
@@ -3607,7 +3608,9 @@ final class Huddle: NSObject, NSMenuDelegate {
     /// A sidebar width as saved: below the named minimum it snaps to the icons-only strip, and it never
     /// goes past the widest.
     static func snapWidth(_ w: CGFloat) -> CGFloat {
-        w < sidebarMinNamed ? sidebarIconsOnly : min(sidebarMax, w.rounded())
+        // Two widths only (the owner's call): the icon strip, or the narrowest that shows window titles.
+        // A drag lets go closer to one or the other.
+        w < (sidebarIconsOnly + sidebarMinTitles) / 2 ? sidebarIconsOnly : sidebarMinTitles
     }
 
     /// Tabs on top, or a sidebar on the left or right. The group's footprint (window plus tabs) stays
