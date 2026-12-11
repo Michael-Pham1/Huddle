@@ -11,7 +11,7 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$app/Contents/MacOS"
 cp "$src/Info.plist" "$app/Contents/Info.plist"
 "$swiftc" -swift-version 5 -parse-as-library -O -sdk "$sdk" -module-cache-path "$tmp/mc" \
-  -target arm64-apple-macos14.0 -framework Carbon "$src/Huddle.swift" -o "$app/Contents/MacOS/Huddle"
+  -target arm64-apple-macos14.0 -framework Carbon "$src"/Sources/*.swift -o "$app/Contents/MacOS/Huddle"
 # Identify the app by bundle ID (not by file hash) so Accessibility permission survives rebuilds.
 codesign --force --sign - -r='designated => identifier "com.local.huddle"' "$app"
 echo "Built $app"
