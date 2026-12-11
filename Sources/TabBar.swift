@@ -1,0 +1,930 @@
+import AppKit
+import QuartzCore
+import ApplicationServices
+import Carbon.HIToolbox
+import ServiceManagement
+import UniformTypeIdentifiers
+
+// MARK: - Tab bar (a glass strip that sits on top of the group's window)
+
+final class TabBar: NSPanel, NSTextFieldDelegate {
+    weak var group: TabGroup?
+
+    private var layoutKey = ""
+    private var activeBid: String?
+    private var pair: [String] = []          // the group's split (left, right), if any
+    private var pairLive = false             // both sides are on screen
+    private var background: NSView              // the glass (or solid color); it can slide within the panel (Auto-Hide → Slide)
+    private let root = BarContent()              // the panel's content: clear, holds the glass
+    private let container: BarContent
+    private let highlight = FillView()
+    private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
+    private var nameView: TabView?
+    private var tabViews: [TabView] = []
+    private var plusView: TabView?
+    private var tabsStartX: CGFloat = 0
+    private var tabW: CGFloat = 0
+    private let gap: CGFloat = 2
+    // Sidebar (vertical) layout
+    private(set) var placement: TabPlacement = .top
+    private(set) var sideWidth: CGFloat = 200
+    private var vertical: Bool { placement.isSide }
+    private var rowX: CGFloat = 0, rowW: CGFloat = 0
+    private var rowH: CGFloat = 40
+    private var tabsTop: CGFloat = 0           // the first row's top edge (container coordinates, y up)
+    private var overlayMode = false
+    private var dropOverlay: FillView?
+    /// Where the glass sits in the panel when the bar shows, and where it slides to when it hides (just
+    /// outside the panel, which clips it: off the window's top edge, or off its side for a sidebar card).
+    /// A faint line on the window's edge while a floating sidebar is hidden, so you know it's there.
+    private let hint = FillView()
+    private var glassShown = NSRect.zero
+    private var glassHidden = NSRect.zero
+    /// Hover to expand (see HoverExpander): the icons-only strip it watches, and the expander.
+    private let hoverZone = HoverZone()
+    private lazy var expander = makeExpander()
+    /// Laid out wide for hover-expand, over the window.
+    private var expanding: Bool { expander.isOut }
+    private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
+    private var nameField: NSTextField?      // renaming the group in place, over its name
+    private let nameBox = FillView()         // the field's rounded background, with room around the text
+    /// At the sidebar's bottom: set its width to icons only, the narrowest with names, or the narrowest with
+    /// window titles. Stacked in the icons-only strip, side by side otherwise.
+    private let sizeButtons = [
+        SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
+        SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
+    ]
+    private var lastWindowFrame: CGRect?
+    /// The width the sidebar shows at: its own, or wider while expanded on hover.
+    private var shownWidth: CGFloat { expanding ? max(sideWidth, expander.width) : sideWidth }
+
+    private static func makeGlass(_ container: NSView, radius: CGFloat) -> NSView {
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()          // native Liquid Glass
+            glass.style = .regular
+            glass.cornerRadius = radius
+            glass.contentView = container
+            return glass
+        }
+        let fx = NSVisualEffectView()
+        fx.material = .titlebar
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.maskImage = TabBar.roundedMask(radius: radius)
+        fx.addSubview(container)
+        return fx
+    }
+
+    init() {
+        let c = BarContent()
+        container = c
+        background = Self.makeGlass(c, radius: 12)
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: barHeight),
+                   styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        // Above every app window, always, and never re-levelled: activating an app lifts its windows over
+        // everything at the normal level, which made floating tabs flicker under the new tab. (Changing a
+        // glass panel's level makes the glass re-render; see AGENTS.md.)
+        level = .floating
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        becomesKeyOnlyIfNeeded = true
+        acceptsMouseMovedEvents = true
+        // .transient keeps the bar out of Mission Control. Its Space is set explicitly (see Spaces).
+        collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        // The glass is a subview, not the content view, so it can move while the panel stays put (moving
+        // the panel itself every frame is what made the bar jumpy before).
+        contentView = root
+        root.addSubview(background)
+        background.frame = root.bounds
+        hint.color = NSColor.labelColor.withAlphaComponent(0.25)
+        hint.radius = 1.5
+        hint.alphaValue = 0
+        root.addSubview(hint)
+        hoverZone.onHover = { [weak self] in self?.expander.pointerArrived() }
+        hoverZone.onExit = { [weak self] in self?.expander.cancelWait() }
+        root.addSubview(hoverZone)
+        nameDivider.color = NSColor.labelColor.withAlphaComponent(0.15)
+        nameDivider.isHidden = true
+        container.addSubview(nameDivider)
+        for b in sizeButtons {
+            b.isHidden = true
+            b.onClick = { [weak self] w in
+                guard let g = self?.group else { return }
+                Huddle.shared.setSidebarWidth(g, w)
+            }
+            container.addSubview(b)
+        }
+        container.autoresizingMask = [.width, .height]
+        // The current tab: a clearly lighter fill with a faint edge, so it stands out from the others.
+        highlight.color = NSColor.labelColor.withAlphaComponent(0.24)
+        highlight.borderColor = NSColor.labelColor.withAlphaComponent(0.18)
+        highlight.borderWidth = 1
+        pairOutline.borderColor = NSColor.labelColor.withAlphaComponent(0.2)
+        pairOutline.borderWidth = 1
+        pairOutline.isHidden = true
+        container.addSubview(pairOutline)
+        container.addSubview(highlight)
+        if Prefs.background != .glass { applyBackground() }
+    }
+    /// Only while the group's name is being edited in place (it needs the keyboard). The panel stays
+    /// non-activating, so the group's app stays the active app.
+    override var canBecomeKey: Bool { nameField != nil }
+    override var canBecomeMain: Bool { false }
+
+    static func roundedMask(radius: CGFloat) -> NSImage {
+        let side = radius * 2 + 1
+        let img = NSImage(size: NSSize(width: side, height: side), flipped: false) { r in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: r, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        img.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        img.resizingMode = .stretch
+        return img
+    }
+
+    private var cornerRadius: CGFloat = 12
+    private func setCornerRadius(_ r: CGFloat) {
+        cornerRadius = r
+        if #available(macOS 26.0, *), let glass = background as? NSGlassEffectView {
+            glass.cornerRadius = r
+        } else if let fx = background as? NSVisualEffectView {
+            fx.maskImage = TabBar.roundedMask(radius: r)
+        } else {
+            background.layer?.cornerRadius = r
+        }
+    }
+
+    /// Liquid Glass or a solid color (Prefs.background). Swaps the view behind the tabs in place, keeping
+    /// its frame and fade, and picks light or dark text to suit a solid color.
+    func applyBackground() {
+        let solid = Prefs.background == .color
+        let color = NSColor(hex: Prefs.backgroundHex) ?? NSColor(white: 0.12, alpha: 1)
+        if solid != (background is SolidBackground) {
+            let old = background
+            let new: NSView = solid ? SolidBackground() : Self.makeGlass(container, radius: cornerRadius)
+            if solid { new.addSubview(container) }
+            new.frame = old.frame
+            new.alphaValue = old.alphaValue
+            root.addSubview(new, positioned: .below, relativeTo: old)
+            old.removeFromSuperview()
+            background = new
+            container.frame = new.bounds
+            setCornerRadius(cornerRadius)
+        }
+        background.layer?.backgroundColor = solid ? color.cgColor : nil
+        appearance = solid ? NSAppearance(named: color.isDark ? .darkAqua : .aqua) : nil
+        layoutTabs()
+    }
+
+    // MARK: Content
+
+    func update(_ g: TabGroup) {
+        group = g
+        guard draggingTab == nil else { return }      // don't rebuild under a tab being dragged
+        // Rebuild only when the tabs themselves change. Everything else (running, closed window,
+        // opening, badge) updates the tabs in place, so a hover or click in progress isn't lost.
+        let split = g.split.map { $0.left + "+" + $0.right } ?? ""
+        let key = (g.title ?? "") + "|" + g.members.joined(separator: ",") + "|" + split
+            + "|" + g.placement.rawValue
+        if key != layoutKey {
+            placement = g.placement
+            layoutKey = key
+            rebuild(g)
+            return
+        }
+        for t in tabViews { if let bid = t.bid { t.apply(Self.state(of: bid, in: g)) } }
+        if g.activeBid != activeBid || g.isSplitShowing != pairLive {
+            pairLive = g.isSplitShowing
+            setActive(g.activeBid, animated: true)
+        }
+    }
+
+    private static func state(of bid: String, in g: TabGroup) -> TabView.State {
+        let running = Apps.running(bid) != nil
+        let windowless = running && g.windowless.contains(bid)
+        let name = Apps.name(bid)
+        let opening = g.opening == bid
+        let tip = opening ? "Opening \(name)…"
+            : !running ? "\(name) isn't open. Click to open it."
+            : windowless ? "\(name) has no open window. Click to reopen it." : nil
+        let subtitle = g.placement.isSide && running && !windowless ? g.titles[bid] : nil
+        return TabView.State(title: name, subtitle: subtitle, dimmed: !running || windowless, opening: opening, badge: DockBadges.current[bid],
+                             tooltip: tip, canQuit: running, canCloseWindow: running && !windowless)
+    }
+
+    private func rebuild(_ g: TabGroup) {
+        tabViews.forEach { $0.removeFromSuperview() }
+        nameView?.removeFromSuperview()
+        plusView?.removeFromSuperview()
+        tabViews = []
+        nameView = nil
+        pair = g.split.map { [$0.left, $0.right] } ?? []
+
+        if let title = g.title {
+            let n = TabView(kind: .name, vertical: vertical, state: .init(title: title, tooltip: "Click to rename this group"))
+            n.onClick = { [weak g] in if let g { Huddle.shared.rename(g) } }
+            n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.active) } ?? NSMenu() }
+            container.addSubview(n)
+            nameView = n
+        }
+        for bid in g.members {
+            let t = TabView(kind: .app, bid: bid, icon: Apps.icon(bid), vertical: vertical, state: Self.state(of: bid, in: g))
+            t.onClick = { [weak g] in
+                guard let g, let i = g.members.firstIndex(of: bid) else { return }
+                Huddle.shared.switchTo(g, i, activate: true)
+            }
+            t.onOptionClick = { [weak g] in if let g { Huddle.shared.optionClick(bid, in: g) } }
+            t.onRemove = { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } }
+            t.onQuit = { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } }
+            t.onCloseWindow = { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } }
+            t.menuProvider = { [weak g] in
+                guard let g, let i = g.members.firstIndex(of: bid) else { return NSMenu() }
+                return Huddle.shared.tabMenu(g, i)
+            }
+            t.onDragBegan = { [weak self] in self?.dragBegan($0, $1) }
+            t.onDragMoved = { [weak self] in self?.dragMoved($0, $1) }
+            t.onDragEnded = { [weak self] in self?.dragEnded($0, $1) }
+            container.addSubview(t)
+            tabViews.append(t)
+        }
+        let plus = vertical
+            ? TabView(kind: .add, icon: Self.plusSymbol, vertical: true, state: .init(title: "Add App", tooltip: "Add an app to this group"))
+            : TabView(kind: .add, state: .init(title: "+", tooltip: "Add an app to this group"))
+        plus.onClick = { [weak g, weak plus] in
+            guard let g, let plus, let window = plus.window else { return }
+            // Pop up at a screen point rather than in the bar's window: a menu tied to the bar's window
+            // raises the bar above the app window while it opens (a flicker under the tabs).
+            let p = window.convertPoint(toScreen: plus.convert(NSPoint(x: 0, y: plus.vertical ? -2 : 0), to: nil))
+            Huddle.shared.addMenu(g).popUp(positioning: nil, at: p, in: nil)
+        }
+        container.addSubview(plus)
+        plusView = plus
+        pairLive = g.isSplitShowing
+        layoutTabs()
+        setActive(g.activeBid, animated: false)
+    }
+
+    private func setActive(_ bid: String?, animated: Bool) {
+        activeBid = bid
+        let pairShowing = pairLive
+        for t in tabViews {
+            t.active = t.bid == bid
+            t.shown = pairShowing && t.bid != bid && t.bid.map(pair.contains) == true
+        }
+        placeHighlight(animated: animated)
+    }
+
+    /// The frame spanning a split's two tabs (they're always next to each other).
+    private func pairRect() -> NSRect? {
+        let idx = tabViews.indices.filter { tabViews[$0].bid.map(pair.contains) == true }
+        guard idx.count == 2 else { return nil }
+        return slotFrame(idx[0]).union(slotFrame(idx[1]))
+    }
+
+    /// Sidebar rows keep their spacing, but the highlight (and the hover fill) sits a little inside the row.
+    static let rowFillInset = NSSize(width: 2, height: 3)
+    private func fill(_ r: NSRect) -> NSRect {
+        vertical ? r.insetBy(dx: Self.rowFillInset.width, dy: Self.rowFillInset.height) : r
+    }
+
+    /// The active-tab highlight is one view that glides between tabs. When the active tab is a side of
+    /// the split, it stretches over both of the split's tabs, so they read as one joined capsule.
+    private func placeHighlight(animated: Bool) {
+        let joined = pairRect()
+        let pairShowing = pairLive
+        if let joined, !pairShowing {
+            pairOutline.frame = fill(joined)
+            pairOutline.radius = tabRadius
+            pairOutline.isHidden = false
+        } else {
+            pairOutline.isHidden = true
+        }
+        guard let i = tabViews.firstIndex(where: { $0.bid == activeBid }) else { highlight.isHidden = true; return }
+        let target = fill(pairShowing ? (joined ?? slotFrame(i)) : slotFrame(i))
+        let wasHidden = highlight.isHidden || highlight.frame.isEmpty
+        highlight.isHidden = false
+        highlight.radius = tabRadius
+        if animated && !wasHidden && Prefs.animateTabs {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                ctx.allowsImplicitAnimation = true
+                highlight.animator().frame = target
+            }
+        } else {
+            highlight.frame = target
+        }
+    }
+
+    private static let plusSymbol = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add App")?
+        .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+
+    private func slotFrame(_ i: Int) -> NSRect {
+        if vertical {
+            return NSRect(x: rowX, y: tabsTop - CGFloat(i + 1) * rowH - CGFloat(i) * gap, width: rowW, height: rowH)
+        }
+        let h = barHeight - 6
+        return NSRect(x: tabsStartX + CGFloat(i) * (tabW + gap), y: container.bounds.height - barHeight + 3, width: tabW, height: h)
+    }
+
+    private func layoutTabs() {
+        container.frame = background.bounds
+        if !vertical { sizeButtons.forEach { $0.isHidden = true } }
+        if vertical { layoutVertical() } else { layoutHorizontal() }
+        if draggingTab == nil { placeHighlight(animated: false) }
+        if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
+    }
+
+    /// While the window's edge next to the sidebar is dragged: lays the rows out for `w`. A docked
+    /// sidebar's outer edge stays put and the panel follows the new width.
+    func setLiveWidth(_ w: CGFloat) {
+        expander.collapse()
+        guard placement.isSide, abs(w - sideWidth) >= 0.5 else { return }
+        sideWidth = w
+        if !overlayMode {
+            // The outer edge stays put; the panel and its glass follow the new width.
+            var r = frame
+            let pw = w + windowCorner
+            if placement == .left { r.size.width = pw } else { r.origin.x = r.maxX - pw; r.size.width = pw }
+            setFrame(r, display: true)
+            glassShown = BarFrame.dockedGlass(placement, width: w, height: r.height)
+            glassHidden = glassShown
+            background.frame = glassShown
+            updateCornerMask()
+        }
+        layoutTabs()
+    }
+
+    /// Trims the panel to the tabs plus, where they meet the window, the slivers outside the window's two
+    /// rounded corners there, so the glass fills those corners instead of showing what's behind. None while
+    /// the bar floats over the window or is expanded on hover.
+    private func updateCornerMask() {
+        root.wantsLayer = true
+        let b = root.bounds
+        let r = windowCorner
+        guard !overlayMode, !expanding, b.width > r, b.height > r else { root.layer?.mask = nil; return }
+        let p = CGMutablePath()
+        // A sliver: the square corner, along both edges for r, and the window's arc between them.
+        func notch(corner c: CGPoint, center o: CGPoint, from a0: CGFloat, to a1: CGFloat) {
+            p.move(to: c)
+            p.addArc(center: o, radius: r, startAngle: a0, endAngle: a1, clockwise: false)
+            p.closeSubpath()
+        }
+        let hp = CGFloat.pi / 2
+        if placement == .top {
+            p.addRect(CGRect(x: 0, y: r, width: b.width, height: b.height - r))
+            notch(corner: CGPoint(x: 0, y: r), center: CGPoint(x: r, y: 0), from: hp, to: 2 * hp)
+            notch(corner: CGPoint(x: b.width, y: r), center: CGPoint(x: b.width - r, y: 0), from: 0, to: hp)
+        } else if placement == .left {
+            let e = b.width - r                       // the window's left edge
+            p.addRect(CGRect(x: 0, y: 0, width: e, height: b.height))
+            notch(corner: CGPoint(x: e, y: b.height), center: CGPoint(x: e + r, y: b.height - r), from: hp, to: 2 * hp)
+            notch(corner: CGPoint(x: e, y: 0), center: CGPoint(x: e + r, y: r), from: 2 * hp, to: 3 * hp)
+        } else {
+            p.addRect(CGRect(x: r, y: 0, width: b.width - r, height: b.height))   // the window's right edge is at x = r
+            notch(corner: CGPoint(x: r, y: b.height), center: CGPoint(x: 0, y: b.height - r), from: 0, to: hp)
+            notch(corner: CGPoint(x: r, y: 0), center: CGPoint(x: 0, y: r), from: 3 * hp, to: 4 * hp)
+        }
+        let m = (root.layer?.mask as? CAShapeLayer) ?? CAShapeLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        m.frame = b
+        m.path = p
+        CATransaction.commit()
+        root.layer?.mask = m
+    }
+
+    /// The part of the panel the sidebar shows in: `sideWidth` wide, at the panel's outer edge. The rest
+    /// of the panel is behind the window.
+    private func sideArea() -> NSRect {
+        let b = container.bounds
+        let w = min(shownWidth, b.width)
+        return NSRect(x: placement == .right ? b.width - w : 0, y: 0, width: w, height: b.height)
+    }
+
+    /// Sidebar: the group's name (if it has one), then a row per tab, then "Add App".
+    private func layoutVertical() {
+        let a = sideArea()
+        let iconOnly = a.width < sidebarMinNamed
+        // Rows stop 8 pt short of the window's edge, so its resize zone can't take their clicks.
+        let toWindow: CGFloat = 8, toOuter: CGFloat = 6
+        rowX = a.minX + (placement == .left ? toOuter : toWindow)
+        rowW = max(20, a.width - toOuter - toWindow)
+        // Expanded on hover, the rows keep the icons-only strip's spots and sizes and just grow sideways:
+        // no group name pushing them down, icons where they were.
+        let strip = expanding ? sidebarIconsOnly - toOuter - toWindow : 0
+        var y = a.maxY - 8
+        if let nameView {
+            nameView.isHidden = iconOnly || expanding
+            if !iconOnly && !expanding {
+                let h: CGFloat = 28
+                nameView.frame = NSRect(x: rowX, y: y - h, width: rowW, height: h)
+                y -= h + 4
+            }
+        }
+        let n = CGFloat(tabViews.count)
+        // "Add App" is as tall as an app row, so its hover fill is the same squarish shape.
+        var addH: CGFloat = 40
+        var h: CGFloat = 40
+        // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
+        // expanded, so the rows don't move), side by side otherwise.
+        let bs: CGFloat = 28, bGap: CGFloat = 2
+        let stacked = iconOnly || expanding
+        let nb = CGFloat(sizeButtons.count)
+        let footer = (stacked ? nb * bs + (nb - 1) * bGap : bs) + 8
+        // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
+        let avail = y - 8 - addH - gap - footer
+        if n > 0, n * (h + gap) > avail { h = max(30, floor(avail / n - gap)) }
+        rowH = h
+        addH = h
+        // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
+        // outer edge, instead of stretching into a wide rectangle while the sidebar is dragged wider or
+        // narrower.
+        if iconOnly {
+            let w = min(rowW, sidebarIconsOnly - toOuter - toWindow)
+            if placement == .right { rowX += rowW - w }
+            rowW = w
+        }
+        tabsTop = y
+        for (i, t) in tabViews.enumerated() {
+            t.iconOnly = iconOnly
+            t.iconStrip = strip
+            t.showsSubtitle = a.width >= sidebarMinTitles
+            if t !== draggingTab { t.frame = slotFrame(i) }
+        }
+        plusView?.iconOnly = iconOnly
+        plusView?.iconStrip = strip
+        let plusY = y - n * (h + gap) - addH
+        plusView?.frame = NSRect(x: rowX, y: plusY, width: rowW, height: addH)
+        // Expanded on hover: the group's name goes under the last row, below a thin line, so the rows above
+        // stay where they are in the strip.
+        let nameBelow = expanding && !iconOnly && nameView != nil
+        nameDivider.isHidden = !nameBelow
+        if nameBelow, let nameView {
+            let nh: CGFloat = 28
+            nameDivider.frame = NSRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
+            nameView.isHidden = false
+            nameView.frame = NSRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
+        }
+        if let nameField {
+            if let nameView, !nameView.isHidden { placeNameField(nameField, over: nameView) } else { endRename(save: true) }
+        }
+        let current = sideWidth < sidebarMinTitles ? 0 : 1
+        let vertical = iconOnly
+        let k = CGFloat(sizeButtons.count)
+        let rowLeft = vertical ? rowX + (rowW - bs) / 2 : rowX + (rowW - k * bs - (k - 1) * bGap) / 2
+        for (i, b) in sizeButtons.enumerated() {
+            b.isHidden = false
+            b.selected = i == current
+            b.frame = vertical
+                ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
+                : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
+        }
+    }
+
+    private func layoutHorizontal() {
+        let h = barHeight - 6
+        let y = container.bounds.height - barHeight + 3
+        let pad: CGFloat = 5, plusW = barHeight - 8
+        let n = CGFloat(max(1, tabViews.count))
+        func width(nameW: CGFloat) -> CGFloat {
+            let start = pad + (nameView == nil ? 0 : nameW + 8)
+            return min(160, (container.bounds.width - start - plusW - pad - gap * n) / n)
+        }
+        var nameW = min(180, nameView?.fittingWidth ?? 0)
+        var w = width(nameW: nameW)
+        // Too tight for names: shrink the group name first, then fall back to icon-only tabs.
+        let threshold: CGFloat = 96
+        if w < threshold, nameView != nil { nameW = min(110, nameW); w = width(nameW: nameW) }
+        let iconOnly = w < threshold
+        w = max(iconOnly ? 30 : 44, w)
+
+        var x = pad
+        if let nameView {
+            nameView.frame = NSRect(x: x, y: y, width: nameW, height: h)
+            x += nameW + 8
+        }
+        tabsStartX = x
+        tabW = w
+        for t in tabViews {
+            t.iconOnly = iconOnly
+            if t !== draggingTab { t.frame = NSRect(x: x, y: y, width: w, height: h) }
+            x += w + gap
+        }
+        plusView?.frame = NSRect(x: x, y: y, width: plusW, height: h)
+    }
+
+    // MARK: Dragging tabs (reorder, or drag off the bar to remove)
+
+    private var draggingTab: TabView?
+    private var dragOffsetX: CGFloat = 0
+    private var dragOffsetY: CGFloat = 0
+    private var dragFrom = 0
+    private var dragTo = 0
+    private var dragOff = false
+
+    private func dragBegan(_ t: TabView, _ p: NSPoint) {
+        let q = container.convert(p, from: nil)
+        draggingTab = t
+        dragFrom = tabViews.firstIndex(of: t) ?? 0
+        dragTo = dragFrom
+        dragOff = false
+        dragOffsetX = q.x - t.frame.minX
+        dragOffsetY = q.y - t.frame.minY
+        pairOutline.isHidden = true      // the tabs come apart while dragging; placed again after
+        t.removeFromSuperview()
+        container.addSubview(t)          // draw above the other tabs
+    }
+
+    private func dragMoved(_ t: TabView, _ p: NSPoint) {
+        let q = container.convert(p, from: nil)
+        var target: Int
+        if vertical {
+            // Up and down to reorder; more than 40 pt sideways out of the sidebar (over the window) to remove.
+            let a = sideArea()
+            dragOff = q.x < a.minX - 40 || q.x > a.maxX + 40
+            let last = tabViews.count - 1
+            let minY = slotFrame(last).minY, maxY = slotFrame(0).minY
+            t.frame.origin.y = min(max(q.y - dragOffsetY, minY), maxY)
+            target = Int(((tabsTop - t.frame.maxY) / (rowH + gap)).rounded())
+        } else {
+            let stripMid = container.bounds.height - barHeight / 2
+            dragOff = abs(q.y - stripMid) > barHeight * 1.4
+            let maxX = tabsStartX + CGFloat(tabViews.count - 1) * (tabW + gap)
+            t.frame.origin.x = min(max(q.x - dragOffsetX, tabsStartX), maxX)
+            target = Int(((t.frame.minX - tabsStartX) / (tabW + gap)).rounded())
+        }
+        t.alphaValue = dragOff ? 0.35 : 1
+        target = dragOff ? dragFrom : max(0, min(tabViews.count - 1, target))
+        if target != dragTo {
+            dragTo = target
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                ctx.allowsImplicitAnimation = true
+                var slot = 0
+                for o in tabViews where o !== t {
+                    if slot == dragTo { slot += 1 }
+                    o.animator().frame = slotFrame(slot)
+                    if o.bid == activeBid { highlight.animator().frame = fill(slotFrame(slot)) }
+                    slot += 1
+                }
+            }
+        }
+        if t.bid == activeBid { highlight.frame = fill(t.frame) }
+    }
+
+    private func dragEnded(_ t: TabView, _ p: NSPoint) {
+        dragMoved(t, p)
+        draggingTab = nil
+        t.alphaValue = 1
+        guard let g = group, let bid = t.bid else { return }
+        if dragOff {
+            Huddle.shared.remove(bid, from: g)
+        } else if dragTo != dragFrom {
+            Huddle.shared.moveTab(g, from: dragFrom, to: dragTo)
+        } else {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                ctx.allowsImplicitAnimation = true
+                t.animator().frame = slotFrame(dragFrom)
+            }
+            placeHighlight(animated: true)
+        }
+    }
+
+    // MARK: Drop target (dragging another app's window onto this bar)
+
+    private func dropRect() -> NSRect {
+        if vertical { return sideArea().insetBy(dx: 4, dy: 4) }
+        return NSRect(x: 3, y: container.bounds.height - barHeight + 2, width: container.bounds.width - 6, height: barHeight - 4)
+    }
+
+    /// Where a window dragged over this bar offers to join the group (screen coordinates): the tab strip,
+    /// or the whole sidebar.
+    func dropZone() -> NSRect {
+        let f = frame
+        if vertical {
+            let w = min(sideWidth, f.width)
+            return NSRect(x: placement == .right ? f.maxX - w : f.minX, y: f.minY, width: w, height: f.height)
+        }
+        return NSRect(x: f.minX, y: f.maxY - barHeight - 10, width: f.width, height: barHeight + 20)
+    }
+
+    /// The drop overlay's label: one line on the top bar; "Add" over the app's name in a sidebar, or
+    /// just a + with icons only.
+    private func layoutDropLabel(_ o: FillView) {
+        guard let l = o.subviews.first as? NSTextField else { return }
+        let lh = l.intrinsicContentSize.height
+        l.frame = NSRect(x: 4, y: (o.bounds.height - lh) / 2, width: max(0, o.bounds.width - 8), height: lh)
+    }
+
+    func setDropTarget(_ appName: String?) {
+        if let appName {
+            expander.collapse()
+            if dropOverlay == nil {
+                let o = FillView()
+                o.color = NSColor.controlAccentColor.withAlphaComponent(0.22)
+                o.borderColor = .controlAccentColor
+                let l = NSTextField(wrappingLabelWithString: "")
+                l.font = .systemFont(ofSize: 12, weight: .semibold)
+                l.alignment = .center
+                o.addSubview(l)
+                container.addSubview(o)
+                dropOverlay = o
+            }
+            guard let o = dropOverlay else { return }
+            o.frame = dropRect()
+            o.radius = tabRadius
+            if let l = o.subviews.first as? NSTextField {
+                l.stringValue = !vertical ? "Add \(appName) to this group"
+                    : sideWidth < sidebarMinNamed ? "+" : "Add\n\(appName)"
+                l.preferredMaxLayoutWidth = max(0, o.bounds.width - 8)
+                layoutDropLabel(o)
+            }
+            alphaValue = 1
+            orderFrontRegardless()
+        } else if let o = dropOverlay {
+            o.removeFromSuperview()
+            dropOverlay = nil
+        }
+    }
+
+    // MARK: Positioning
+
+    /// Positions the bar for `windowFrame` (AX coordinates). Normally the bar sits above the window and
+    /// reaches `windowCorner` over it to fill its rounded corners; in Auto-Hide (or with no room above) it
+    /// floats as a pill over the window's top edge. A sidebar sits beside the window, as tall as it, or
+    /// floats over its edge (Auto-Hide, or a split showing).
+    func position(for windowFrame: CGRect, _ g: TabGroup) {
+        let widthChanged = sideWidth != g.sidebarWidth
+        placement = g.placement
+        sideWidth = g.sidebarWidth
+        lastWindowFrame = windowFrame
+        if expanding && (!placement.isSide || sideWidth >= sidebarMinNamed) { expander.collapse() }
+        let bf = BarFrame.compute(window: windowFrame, placement: placement, sideWidth: sideWidth, shownWidth: shownWidth,
+                                  expanding: expanding, floats: g.autoHides, autoHide: Prefs.autoHide,
+                                  visibleTop: placement.isSide ? nil : Screens.visibleAX(for: windowFrame)?.minY)
+        let ax = bf.panel, overlay = bf.overlay, radius = bf.radius
+        let shown = bf.glassShown, hidden = bf.glassHidden
+        if overlay != overlayMode || cornerRadius != radius {
+            overlayMode = overlay
+            setCornerRadius(radius)
+        }
+        // The icons-only strip (where hovering expands it): the sidebar's own width at its outer edge.
+        hoverZone.frame = placement.isSide && sideWidth < sidebarMinNamed
+            ? NSRect(x: placement == .left ? 0 : ax.width - sideWidth, y: 0, width: sideWidth, height: ax.height) : .zero
+        let r = Screens.flip(ax)
+        let resized = frame.size != r.size
+        if resized { setFrame(r, display: true) } else if frame.origin != r.origin { setFrameOrigin(r.origin) }
+        if shown != glassShown || hidden != glassHidden {
+            glassShown = shown
+            glassHidden = hidden
+            background.frame = revealed || !slides ? shown : hidden
+            layoutTabs()
+            updateHint(animated: false)
+        } else if resized || widthChanged {
+            layoutTabs()
+            updateHint(animated: false)
+        }
+        updateCornerMask()
+    }
+
+    // MARK: Hover to expand
+
+    // The bar's answers to the expander (weak: a running display link keeps the expander alive).
+    private func makeExpander() -> HoverExpander {
+        let x = HoverExpander(view: root)
+        x.baseWidth = { [weak self] in self?.sideWidth ?? 0 }
+        x.canStart = { [weak self] in self?.canExpand ?? false }
+        x.pointerOnStrip = { [weak self] in self.map { $0.pointer(in: $0.hoverZone.frame) } ?? false }
+        x.pointerOnGlass = { [weak self] in self.map { $0.pointer(in: $0.background.frame.insetBy(dx: -2, dy: -2)) } ?? false }
+        x.busy = { [weak self] in self?.expandBusy ?? false }
+        x.mustCollapse = { [weak self] in self?.mustCollapse ?? true }
+        x.onWidth = { [weak self] in
+            guard let self, let f = self.lastWindowFrame, let g = self.group else { return }
+            self.position(for: f, g)
+        }
+        x.onPinButtons = { [weak self] on in self?.tabViews.forEach { $0.buttonsPinned = on } }
+        return x
+    }
+
+    /// An icons-only sidebar that's fully showing, with nothing else going on.
+    private var canExpand: Bool {
+        guard placement.isSide, sideWidth < sidebarMinNamed, isVisible, revealed, !dragHidden, !occluded,
+              alphaValue == 1, background.alphaValue == 1, draggingTab == nil, dropOverlay == nil,
+              NSEvent.pressedMouseButtons == 0, lastWindowFrame != nil,
+              let g = group, !g.dragging, !g.resizingSidebar else { return false }
+        return true
+    }
+    /// Mid-click, dragging a tab, renaming, or one of its menus open.
+    private var expandBusy: Bool {
+        NSEvent.pressedMouseButtons != 0 || draggingTab != nil || nameField != nil
+            || RunLoop.current.currentMode == .eventTracking
+    }
+    private var mustCollapse: Bool {
+        guard lastWindowFrame != nil, let g = group else { return true }
+        return g.dragging || g.resizingSidebar || !isVisible || !revealed || dropOverlay != nil
+    }
+
+    private func pointer(in r: NSRect) -> Bool {
+        convertToScreen(root.convert(r, to: nil)).contains(NSEvent.mouseLocation)
+    }
+
+    /// A click on the strip (picking a tab) starts the expand delay over, so clicking through tabs doesn't
+    /// set off the expansion mid-pick. It expands `HoverExpander.delay` after the last click if the pointer stays.
+    override func sendEvent(_ event: NSEvent) {
+        if placement.isSide, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            expander.cancelWait()
+        }
+        super.sendEvent(event)
+        // The delay starts counting again once the button is up (a click's mouse-up; a tab drag's is taken
+        // by its own loop, and the next pointer move restarts it instead).
+        if !expanding, placement.isSide, [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type) {
+            DispatchQueue.main.async { [weak self] in self?.expander.pointerArrived() }
+        }
+    }
+
+    /// Slide applies to a bar floating over its window; a docked bar always fades.
+    private var slides: Bool { Prefs.revealStyle == .slide && overlayMode }
+
+    // MARK: Visibility
+    //
+    // Whether a positioned bar shows, and takes clicks, comes from three independent reasons it might not.
+    // (With nothing to show at all, it's ordered out instead: `hide`.)
+    // - not `revealed`: Auto-Hide with the pointer away. The glass slides out or fades; the hint line stays.
+    // - `dragHidden`: its window is being dragged or resized. The whole panel fades.
+    // - `occluded`: another window covers the window's edge next to the tabs (see Huddle.updateOcclusion).
+    //   Hidden at once, and brought in front of other groups' bars when it comes back.
+    // Clicks pass through whenever any of them hides it: a hidden panel still sits over whatever is
+    // under it, such as another group's tabs at the same spot.
+
+    private(set) var revealed = true
+    private(set) var dragHidden = false
+    private(set) var occluded = false
+
+    private func syncMouse() { ignoresMouseEvents = !revealed || dragHidden || occluded }
+
+    /// Ordered in (invisibly) if it was out. Returns true when it was. Call `settleAlpha` once it's on the
+    /// right Space.
+    func orderInInvisibly() -> Bool {
+        guard !isVisible else { return false }
+        alphaValue = 0
+        orderFrontRegardless()
+        return true
+    }
+    /// The panel's opacity from its state, at once.
+    func settleAlpha() { alphaValue = dragHidden ? 0 : 1 }
+
+    func setDragHidden(_ on: Bool, animated: Bool) {
+        guard on != dragHidden || alphaValue != (on ? 0 : 1) else { return }
+        dragHidden = on
+        syncMouse()
+        guard animated else { settleAlpha(); return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            animator().alphaValue = on ? 0 : 1
+        }
+    }
+
+    func setOccluded(_ on: Bool) {
+        guard on != occluded else { return }
+        occluded = on
+        if on { expander.collapse() }
+        root.isHidden = on
+        syncMouse()
+        if !on, isVisible { orderFrontRegardless() }
+    }
+
+    /// Auto-Hide: shows or hides the bar, by sliding its glass in from the window's edge or by fading.
+    func setRevealed(_ on: Bool, animated: Bool) {
+        revealed = on
+        syncMouse()
+        updateHint(animated: animated)
+        if slides {
+            background.alphaValue = 1
+            let target = on ? glassShown : glassHidden
+            guard animated else { background.frame = target; return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                ctx.allowsImplicitAnimation = true
+                background.animator().frame = target
+            }
+        } else {
+            // Fade the glass, not the panel, so the hint line (outside the glass) can stay.
+            background.frame = glassShown
+            guard animated else { background.alphaValue = on ? 1 : 0; return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                background.animator().alphaValue = on ? 1 : 0
+            }
+        }
+    }
+
+    /// The hint shows while a floating sidebar is hidden: 3 × 32 pt, 3 pt in from the window's edge, halfway
+    /// down. When the sidebar comes out, the hint travels out with it to the sidebar's inner edge as it fades,
+    /// and comes back the same way when the sidebar hides.
+    private func updateHint(animated: Bool) {
+        let on = placement.isSide && overlayMode && !revealed
+        let b = root.bounds
+        let h: CGFloat = 32
+        let y = ((b.height - h) / 2).rounded()
+        let rest = NSRect(x: placement == .right ? b.width - 6 : 3, y: y, width: 3, height: h)
+        let out = NSRect(x: placement == .right ? glassShown.minX + 3 : glassShown.maxX - 6, y: y, width: 3, height: h)
+        guard animated else {
+            hint.frame = on ? rest : out
+            hint.alphaValue = on ? 1 : 0
+            return
+        }
+        if on && hint.alphaValue == 0 { hint.frame = out }     // come back in from where the sidebar's edge is
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = slides ? 0.2 : 0.15
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.allowsImplicitAnimation = true
+            hint.animator().frame = on ? rest : out
+            hint.animator().alphaValue = on ? 1 : 0
+        }
+    }
+    // MARK: Renaming in place
+
+    /// A sidebar showing the group's name: edit it right there. Return saves, Esc cancels, clicking
+    /// anywhere else saves. Returns false when there's no name on screen to edit (use the dialog).
+    func beginRename() -> Bool {
+        guard vertical, nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
+        let f = BarTextField(string: g.title ?? "")
+        f.placeholderString = "Group name"
+        f.font = .systemFont(ofSize: 12, weight: .bold)
+        f.isBezeled = false
+        f.isBordered = false
+        f.drawsBackground = false
+        f.focusRingType = .none
+        nameBox.color = NSColor.labelColor.withAlphaComponent(0.08)
+        nameBox.borderColor = NSColor.labelColor.withAlphaComponent(0.12)
+        nameBox.borderWidth = 1
+        nameBox.radius = 7
+        container.addSubview(nameBox)
+        f.cell?.isScrollable = true
+        f.cell?.wraps = false
+        f.cell?.usesSingleLineMode = true
+        f.delegate = self
+        container.addSubview(f)
+        nameField = f
+        nameView.alphaValue = 0
+        placeNameField(f, over: nameView)
+        makeKey()
+        makeFirstResponder(f)
+        f.currentEditor()?.selectAll(nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(renameLostKey), name: NSWindow.didResignKeyNotification, object: self)
+        return true
+    }
+
+    private lazy var barFieldEditor: BarFieldEditor = {
+        let e = BarFieldEditor()
+        e.isFieldEditor = true
+        return e
+    }()
+    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
+        object is BarTextField ? barFieldEditor : super.fieldEditor(createFlag, for: object)
+    }
+
+    private func placeNameField(_ f: NSTextField, over n: NSView) {
+        // The box spans the name's row with 10 pt of room either side of the text and 6 pt above and below.
+        let th = f.intrinsicContentSize.height
+        let box = NSRect(x: n.frame.minX + 2, y: (n.frame.midY - (th + 12) / 2).rounded(), width: max(40, n.frame.width - 4), height: th + 12)
+        nameBox.frame = box
+        f.frame = NSRect(x: box.minX + 10, y: box.minY + 6, width: max(20, box.width - 20), height: th)
+    }
+
+    @objc private func renameLostKey() { endRename(save: true) }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if sel == #selector(NSResponder.insertNewline(_:)) { endRename(save: true); return true }
+        if sel == #selector(NSResponder.cancelOperation(_:)) { endRename(save: false); return true }
+        return false
+    }
+
+    private func endRename(save: Bool) {
+        guard let f = nameField else { return }
+        nameField = nil              // first: everything below can come back here
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: self)
+        let text = f.stringValue
+        f.delegate = nil
+        f.removeFromSuperview()
+        nameBox.removeFromSuperview()
+        nameView?.alphaValue = 1
+        guard let g = group else { return }
+        if save { Huddle.shared.setTitle(g, text) }
+        Huddle.shared.focusGroupApp(g)
+    }
+
+    func hide() {
+        endRename(save: true)
+        expander.collapse()
+        if isVisible { orderOut(nil) }
+    }
+    func invalidate() { layoutKey = "" }
+}

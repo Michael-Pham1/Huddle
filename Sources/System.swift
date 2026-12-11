@@ -1,0 +1,272 @@
+// Huddle — group windows from different apps into one tabbed window.
+//
+// How it works: every group has one frame. The active tab's app window is moved into
+// that frame and a tab bar is drawn on top of it; the group's other apps are hidden
+// (like ⌘H). Hidden apps don't appear in Mission Control, so each group shows up as a
+// single window there.
+
+import AppKit
+import QuartzCore
+import ApplicationServices
+import Carbon.HIToolbox
+import ServiceManagement
+import UniformTypeIdentifiers
+
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+@_silgen_name("CGSMainConnectionID") func CGSMainConnectionID() -> Int32
+@_silgen_name("CGSGetActiveSpace") func CGSGetActiveSpace(_ cid: Int32) -> UInt64
+@_silgen_name("CGSCopySpacesForWindows") func CGSCopySpacesForWindows(_ cid: Int32, _ mask: Int32, _ wids: CFArray) -> CFArray?
+@_silgen_name("CGSMoveWindowsToManagedSpace") func CGSMoveWindowsToManagedSpace(_ cid: Int32, _ wids: CFArray, _ space: UInt64)
+
+
+/// Spaces (virtual desktops). The bar is pinned to the same Space as its group's window
+/// so it slides in and out with it when you switch Spaces.
+enum Spaces {
+    static let cid = CGSMainConnectionID()
+    static var active: UInt64 { CGSGetActiveSpace(cid) }
+    static func of(_ wid: Int) -> UInt64? {
+        (CGSCopySpacesForWindows(cid, 0x7, [wid] as CFArray) as? [UInt64])?.first
+    }
+    /// Moves one of *our own* windows (the window server refuses this for other apps' windows).
+    static func move(_ wid: Int, to space: UInt64) { CGSMoveWindowsToManagedSpace(cid, [wid] as CFArray, space) }
+
+    /// The call behind the Dock's "Options → Assign To". Unlike moving a window, it works on other
+    /// apps. Looked up at runtime so Huddle still launches if a macOS update removes it.
+    private typealias AssignFn = @convention(c) (Int32, pid_t, UInt64) -> Int32
+    private static let assign: AssignFn? = {
+        guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let f = dlsym(sky, "SLSProcessAssignToSpace") else { return nil }
+        return unsafeBitCast(f, to: AssignFn.self)
+    }()
+    /// Moves all of an app's windows to `space` (also while it's hidden): assign the app to that
+    /// Space, then back to "None", so no lasting assignment is left behind.
+    static func moveApp(_ pid: pid_t, to space: UInt64) {
+        guard let assign else { return }
+        _ = assign(cid, pid, space)
+        _ = assign(cid, pid, 0)
+    }
+    /// Spaces holding the app's normal-size windows, straight from the window server
+    /// (Accessibility often can't see a window on another Space).
+    static func ofApp(_ pid: pid_t) -> Set<UInt64> {
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        var found = Set<UInt64>()
+        for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
+            guard let id = w[kCGWindowNumber as String] as? Int, let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width >= 300, r.height >= 200,
+                  let s = of(id) else { continue }
+            found.insert(s)
+        }
+        return found
+    }
+}
+
+// MARK: - Accessibility helpers
+
+enum AX {
+    static func copy(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+        var v: CFTypeRef?
+        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+    }
+    static func element(_ el: AXUIElement, _ name: String) -> AXUIElement? {
+        guard let v = copy(el, name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return (v as! AXUIElement)
+    }
+    static func string(_ el: AXUIElement, _ name: String) -> String? { copy(el, name) as? String }
+    static func bool(_ el: AXUIElement, _ name: String) -> Bool { (copy(el, name) as? Bool) ?? false }
+    static func elements(_ el: AXUIElement, _ name: String) -> [AXUIElement] {
+        guard let arr = copy(el, name) as? [AnyObject] else { return [] }
+        return arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+    }
+    static func windows(pid: pid_t) -> [AXUIElement] { elements(AXUIElementCreateApplication(pid), kAXWindowsAttribute) }
+
+    static func isUsable(_ w: AXUIElement) -> Bool {
+        guard string(w, kAXRoleAttribute) == kAXWindowRole, !bool(w, kAXMinimizedAttribute) else { return false }
+        let sub = string(w, kAXSubroleAttribute)
+        return sub == nil || sub == kAXStandardWindowSubrole
+    }
+    private static func isAnyWindow(_ w: AXUIElement) -> Bool {
+        string(w, kAXRoleAttribute) == kAXWindowRole && !bool(w, kAXMinimizedAttribute)
+    }
+    /// The app's main standard window.
+    static func mainWindow(pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let w = element(app, name), isUsable(w) { return w }
+        }
+        return windows(pid: pid).first(where: isUsable)
+    }
+    /// Any real window, including a hidden app's (some apps report those as "dialogs").
+    static func anyWindow(pid: pid_t) -> AXUIElement? {
+        if let w = mainWindow(pid: pid) { return w }
+        let app = AXUIElementCreateApplication(pid)
+        for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let w = element(app, name), isAnyWindow(w) { return w }
+        }
+        return windows(pid: pid).first(where: isAnyWindow)
+    }
+    /// Whether the app has any window at all (minimized ones count).
+    static func hasAnyWindow(pid: pid_t) -> Bool {
+        let app = AXUIElementCreateApplication(pid)
+        if element(app, kAXMainWindowAttribute) != nil || element(app, kAXFocusedWindowAttribute) != nil { return true }
+        return !windows(pid: pid).isEmpty
+    }
+    static func frame(_ w: AXUIElement) -> CGRect? {
+        guard let p = copy(w, kAXPositionAttribute), let s = copy(w, kAXSizeAttribute),
+              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+        var pt = CGPoint.zero, sz = CGSize.zero
+        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+        return CGRect(origin: pt, size: sz)
+    }
+    static func setFrame(_ w: AXUIElement, _ r: CGRect) {
+        var pt = r.origin, sz = r.size
+        guard let pv = AXValueCreate(.cgPoint, &pt), let sv = AXValueCreate(.cgSize, &sz) else { return }
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
+        AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
+    }
+    static func focus(_ w: AXUIElement, pid: pid_t) {
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+        AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+    }
+    /// Presses the window's close (red) button. Works on hidden apps' windows too.
+    @discardableResult
+    static func close(_ w: AXUIElement) -> Bool {
+        guard let b = element(w, kAXCloseButtonAttribute) else { return false }
+        return AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
+    }
+    static func windowID(_ w: AXUIElement) -> CGWindowID? {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(w, &id) == .success && id != 0 ? id : nil
+    }
+}
+
+// MARK: - Screen coordinates (AX uses a top-left origin; AppKit uses bottom-left)
+
+enum Screens {
+    static var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+    static func flip(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
+    }
+    /// Usable area (below the menu bar, above the Dock) of the screen holding `r`, in AX coordinates.
+    static func visibleAX(for r: CGRect) -> CGRect? {
+        let cocoa = flip(r)
+        func overlap(_ s: NSScreen) -> CGFloat { let i = s.frame.intersection(cocoa); return i.isNull ? 0 : i.width * i.height }
+        guard let screen = NSScreen.screens.max(by: { overlap($0) < overlap($1) }) else { return nil }
+        return flip(screen.visibleFrame)
+    }
+    /// Moves (and if needed shrinks) a window frame so its tabs fit next to it on its screen.
+    static func roomForBar(_ r: CGRect, _ room: Room) -> CGRect {
+        visibleAX(for: r).map { Geometry.fit(r, room: room, in: $0) } ?? r
+    }
+    /// Keeps a window clear of its tabs on its screen (see Geometry.clear).
+    static func clampBelowBar(_ f: CGRect, previous: CGRect?, room: Room) -> CGRect {
+        visibleAX(for: f).map { Geometry.clear(f, previous: previous, room: room, in: $0) } ?? f
+    }
+    /// The window's real on-screen frame, straight from the window server. Unlike the
+    /// Accessibility position, this updates live while a window is being dragged.
+    static func liveBounds(_ wid: CGWindowID) -> CGRect? {
+        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first,
+              let dict = info[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
+        return r
+    }
+    /// Normal-level windows on screen, front to back, with their frames (window server, AX coordinates).
+    /// Huddle's own windows on screen (any level), front to back.
+    static func ownWindowOrder() -> [CGWindowID] {
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { w in
+            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == me else { return nil }
+            return (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+        }
+    }
+    static func windowStack() -> [(id: CGWindowID, pid: pid_t, frame: CGRect)] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let d = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: d) else { return nil }
+            return (id, pid, r)
+        }
+    }
+}
+
+// MARK: - App info
+
+enum Apps {
+    static func running(_ bid: String?) -> NSRunningApplication? {
+        guard let bid else { return nil }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: bid).first { !$0.isTerminated }
+    }
+    static func url(_ bid: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }
+    private static var fileNames: [String: String] = [:]
+    static func name(_ bid: String) -> String {
+        if let n = running(bid)?.localizedName { return n }
+        if let n = fileNames[bid] { return n }
+        guard let u = url(bid) else { return bid }
+        let n = FileManager.default.displayName(atPath: u.path).replacingOccurrences(of: ".app", with: "")
+        fileNames[bid] = n
+        return n
+    }
+    static func icon(_ bid: String) -> NSImage? {
+        let img = running(bid)?.icon ?? url(bid).map { NSWorkspace.shared.icon(forFile: $0.path) }
+        return img.map(small)
+    }
+    static func small(_ img: NSImage) -> NSImage {
+        let copy = img.copy() as! NSImage
+        copy.size = NSSize(width: 16, height: 16)
+        return copy
+    }
+    /// Regular (Dock) apps that are running, sorted by name.
+    static func candidates(excluding: Set<String>) -> [NSRunningApplication] {
+        let me = Bundle.main.bundleIdentifier
+        return NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && !$0.isTerminated }
+            .filter { guard let b = $0.bundleIdentifier else { return false }; return b != me && !excluding.contains(b) }
+            .sorted { ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending }
+    }
+}
+
+// MARK: - Unread badges (read from the Dock)
+
+enum DockBadges {
+    private(set) static var current: [String: String] = [:]
+    private static var items: [String: AXUIElement] = [:]     // Dock icon per bundle ID
+    private static var scanned = Date.distantPast
+    private static var dockPid: pid_t = 0
+
+    /// Re-reads the red badge on the Dock icons of `bids` (the grouped apps). Returns true if anything
+    /// changed. Finding the icons means walking the whole Dock, so that's only redone every 30 s, when
+    /// the Dock restarts, or when an open app's icon is missing or gone (it just launched or quit).
+    static func poll(_ bids: Set<String>) -> Bool {
+        guard let dock = Apps.running("com.apple.dock") else { return false }
+        let missing = bids.contains { items[$0] == nil && Apps.running($0) != nil }
+        let age = Date().timeIntervalSince(scanned)
+        if dock.processIdentifier != dockPid || age > 30 || (missing && age > 5) {
+            dockPid = dock.processIdentifier
+            scanned = Date()
+            items = [:]
+            for list in AX.elements(AXUIElementCreateApplication(dockPid), kAXChildrenAttribute) {
+                for item in AX.elements(list, kAXChildrenAttribute) {
+                    guard let url = AX.copy(item, "AXURL") as? URL, let bid = Bundle(url: url)?.bundleIdentifier else { continue }
+                    items[bid] = item
+                }
+            }
+        }
+        var found: [String: String] = [:]
+        for bid in bids {
+            guard let item = items[bid] else { continue }
+            var v: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(item, "AXStatusLabel" as CFString, &v) {
+            case .success: if let s = v as? String { found[bid] = s }
+            case .invalidUIElement: items[bid] = nil          // the icon went away; look again next time
+            default: break                                    // no badge
+            }
+        }
+        defer { current = found }
+        return found != current
+    }
+}

@@ -1,0 +1,242 @@
+import AppKit
+
+// MARK: - Layout (pure geometry)
+//
+// Everything in this file works only on the values passed in: no windows, apps, screens or settings are
+// read here. The same input always gives the same answer, so it's covered by tests (./test.sh). The rest
+// of the app gathers the inputs (TabGroup.layout, Screens.visibleAX…) and applies the results.
+// Frames are in AX coordinates (top-left origin, y down) unless a name says otherwise.
+
+/// Where a group's windows and tabs go, from the group's settings and state.
+struct GroupLayout: Equatable {
+    var placement: TabPlacement
+    var sidebarWidth: CGFloat
+    /// The Auto-Hide setting.
+    var autoHide: Bool
+    /// The focused tab is a side of the split and both sides can show.
+    var splitShowing: Bool
+    /// The split's divider (0…1 from the left), while both of its sides can show; nil otherwise.
+    var splitRatio: CGFloat?
+    /// The sidebar stays docked beside the old window until a pair finishes showing.
+    var holdDock = false
+
+    /// The sidebar sits next to the window. Otherwise it floats: with Auto-Hide, or while a split shows in a
+    /// sidebar group (the pair takes the sidebar's space).
+    var docked: Bool { placement.isSide && !splitShowing && !autoHide }
+    /// The bar floats over the window and shows only while the pointer is at the window's edge.
+    var autoHides: Bool { autoHide || (placement.isSide && splitShowing && !holdDock) }
+    /// Space kept free above the window for the top bar (none when it auto-hides over the window).
+    var reservedTop: CGFloat { autoHide ? 0 : barHeight }
+
+    /// The space kept clear next to the window(s) on screen.
+    var room: Room {
+        switch placement {
+        case .top: return Room(top: reservedTop)
+        case .left: return Room(left: docked ? sidebarWidth : 0)
+        case .right: return Room(right: docked ? sidebarWidth : 0)
+        }
+    }
+
+    /// The window plus a sidebar beside it.
+    func outer(of f: CGRect) -> CGRect {
+        switch placement {
+        case .top: return f
+        case .left: return CGRect(x: f.minX - sidebarWidth, y: f.minY, width: f.width + sidebarWidth, height: f.height)
+        case .right: return CGRect(x: f.minX, y: f.minY, width: f.width + sidebarWidth, height: f.height)
+        }
+    }
+    /// The window frame that goes with `outer` (its inverse).
+    func inner(of o: CGRect) -> CGRect {
+        switch placement {
+        case .top: return o
+        case .left: return CGRect(x: o.minX + sidebarWidth, y: o.minY, width: o.width - sidebarWidth, height: o.height)
+        case .right: return CGRect(x: o.minX, y: o.minY, width: o.width - sidebarWidth, height: o.height)
+        }
+    }
+
+    /// The group frame leaves the sidebar's space out (a sidebar group without Auto-Hide). A split's pair
+    /// then covers that space too.
+    var frameExcludesSidebar: Bool { placement.isSide && !autoHide }
+    /// Where a split's two windows go: the group frame, plus the sidebar's space in a sidebar group.
+    func pairArea(of frame: CGRect) -> CGRect { frameExcludesSidebar ? outer(of: frame) : frame }
+    /// The group frame that goes with a pair's area (the inverse of `pairArea`).
+    func frame(forPairArea a: CGRect) -> CGRect { frameExcludesSidebar ? inner(of: a) : a }
+
+    /// The group's footprint on screen: its frame plus the top bar's strip or a docked sidebar.
+    func footprint(of f: CGRect) -> CGRect {
+        if placement == .top { return CGRect(x: f.minX, y: f.minY - reservedTop, width: f.width, height: f.height + reservedTop) }
+        return frameExcludesSidebar ? outer(of: f) : f
+    }
+    /// The group frame that goes with a footprint (the inverse of `footprint`).
+    func frame(inFootprint o: CGRect) -> CGRect {
+        if placement == .top { return CGRect(x: o.minX, y: o.minY + reservedTop, width: o.width, height: o.height - reservedTop) }
+        return frameExcludesSidebar ? inner(of: o) : o
+    }
+
+    /// The split's two halves of the pair's area, while both sides can show.
+    func splitSlots(in frame: CGRect) -> (left: CGRect, right: CGRect)? {
+        guard let ratio = splitRatio else { return nil }
+        let f = pairArea(of: frame)
+        let leftW = (f.width * ratio).rounded()
+        return (CGRect(x: f.minX, y: f.minY, width: leftW, height: f.height),
+                CGRect(x: f.minX + leftW, y: f.minY, width: f.width - leftW, height: f.height))
+    }
+}
+
+enum Geometry {
+    /// Moves (and if needed shrinks) a window frame so its tabs fit next to it within `visible` (the
+    /// screen's usable area).
+    static func fit(_ r: CGRect, room: Room, in visible: CGRect) -> CGRect {
+        var f = r
+        let minTop = visible.minY + room.top
+        if f.minY < minTop { f.origin.y = minTop }
+        if f.maxY > visible.maxY { f.size.height = max(200, visible.maxY - f.minY) }
+        let minX = visible.minX + room.left, maxX = visible.maxX - room.right
+        if f.width > maxX - minX { f.size.width = max(200, maxX - minX) }
+        if f.minX < minX { f.origin.x = minX }
+        if f.maxX > maxX { f.origin.x = max(minX, maxX - f.width) }
+        return f
+    }
+
+    /// Keeps a window clear of its tabs: its top edge below the tab bar, or its edge next to a sidebar
+    /// out of the sidebar's space. If that edge was being dragged (the size changed and the opposite
+    /// edge stayed put), the opposite edge is kept; otherwise the window shifts.
+    static func clear(_ f: CGRect, previous: CGRect?, room: Room, in v: CGRect) -> CGRect {
+        var r = f
+        let top = v.minY + room.top
+        if r.minY < top - 0.5 {
+            if let p = previous, abs(p.height - f.height) > 0.5, abs(p.maxY - f.maxY) < 1 {
+                r.origin.y = top
+                r.size.height = max(100, f.maxY - top)
+            } else {
+                r.origin.y = top
+                if r.maxY > v.maxY { r.size.height = max(200, v.maxY - top) }
+            }
+        }
+        let left = v.minX + room.left
+        if room.left > 0, r.minX < left - 0.5 {
+            if let p = previous, abs(p.width - f.width) > 0.5, abs(p.maxX - f.maxX) < 1 {
+                r.origin.x = left
+                r.size.width = max(200, f.maxX - left)
+            } else {
+                r.origin.x = left
+                if r.maxX > v.maxX { r.size.width = max(200, v.maxX - left) }
+            }
+        }
+        let right = v.maxX - room.right
+        if room.right > 0, r.maxX > right + 0.5 {
+            if let p = previous, abs(p.width - f.width) > 0.5, abs(p.minX - f.minX) < 1 {
+                r.size.width = max(200, right - f.minX)
+            } else {
+                r.origin.x = right - r.width
+                if r.minX < v.minX { r.origin.x = v.minX; r.size.width = max(200, right - v.minX) }
+            }
+        }
+        return r
+    }
+
+    /// A sidebar width as saved. Two widths only (the owner's call): the icon strip, or the narrowest that
+    /// shows window titles. A drag lets go closer to one or the other.
+    static func snapWidth(_ w: CGFloat) -> CGFloat {
+        w < (sidebarIconsOnly + sidebarMinTitles) / 2 ? sidebarIconsOnly : sidebarMinTitles
+    }
+
+    /// The narrowest a split's side may get: its app's minimum (0 = not known yet), and never under 200 pt,
+    /// so a drag can't squeeze a side to nothing.
+    static func splitMinimum(_ appMinimum: CGFloat) -> CGFloat { max(appMinimum, 200) }
+
+    /// Keeps the divider where neither side is narrower than its minimum. 0.5 when they can't both fit.
+    static func clampedRatio(_ ratio: CGFloat, width: CGFloat, minLeft: CGFloat, minRight: CGFloat) -> CGFloat {
+        guard width > 0 else { return ratio }
+        let lo = splitMinimum(minLeft) / width, hi = 1 - splitMinimum(minRight) / width
+        guard lo <= hi else { return 0.5 }
+        return min(max(ratio, lo), hi)
+    }
+
+    /// Whether `region` is mostly hidden by `frames`: any one of them covers more than `share` of it.
+    static func isCovered(_ region: CGRect, by frames: [CGRect], share: CGFloat = 0.3) -> Bool {
+        guard region.width > 0, region.height > 0 else { return false }
+        return frames.contains { f in
+            let i = f.intersection(region)
+            return !i.isNull && i.width * i.height > region.width * region.height * share
+        }
+    }
+
+    /// Only the window's edge next to the sidebar moved between `s` and `l` (its other edges stayed put).
+    static func isSidebarEdgeDrag(_ placement: TabPlacement, from s: CGRect, to l: CGRect) -> Bool {
+        let left = placement == .left
+        let edgeMoved = left ? abs(l.minX - s.minX) > 0.5 : abs(l.maxX - s.maxX) > 0.5
+        let otherEdge = left ? abs(l.maxX - s.maxX) : abs(l.minX - s.minX)
+        return edgeMoved && otherEdge < 1 && abs(l.minY - s.minY) < 1 && abs(l.maxY - s.maxY) < 1
+    }
+}
+
+/// Where a tab bar's panel goes for its window, and where its glass sits inside the panel.
+struct BarFrame: Equatable {
+    /// The panel, AX coordinates.
+    var panel: CGRect
+    /// Floating over the window (Auto-Hide, no room above, or a floating sidebar) rather than beside it.
+    var overlay: Bool
+    var radius: CGFloat
+    /// The glass inside the panel (Cocoa coordinates, y up) while shown, and where it slides to when hidden
+    /// (just outside the panel, which clips it).
+    var glassShown: NSRect
+    var glassHidden: NSRect
+
+    /// How far a glass edge runs on past the panel's edge to look square there (the panel clips it).
+    static let squareOverrun: CGFloat = 14
+
+    /// A docked sidebar's glass: square on the window's side (it runs on past the panel's edge there, which
+    /// clips it), rounded on the outside.
+    static func dockedGlass(_ placement: TabPlacement, width w: CGFloat, height h: CGFloat) -> NSRect {
+        NSRect(x: placement == .left ? 0 : -squareOverrun, y: 0, width: w + windowCorner + squareOverrun, height: h)
+    }
+
+    /// - Parameters:
+    ///   - window: the window(s) the tabs go with.
+    ///   - sideWidth: the sidebar's own width; `shownWidth` is wider while expanded on hover.
+    ///   - floats: the group auto-hides (`GroupLayout.autoHides`).
+    ///   - autoHide: the Auto-Hide setting (a top bar always floats then).
+    ///   - visibleTop: the top of the screen's usable area (below the menu bar), if known.
+    static func compute(window: CGRect, placement: TabPlacement, sideWidth: CGFloat, shownWidth sw: CGFloat,
+                        expanding: Bool, floats: Bool, autoHide: Bool, visibleTop: CGFloat?) -> BarFrame {
+        if placement.isSide && !floats {
+            // Docked: as wide as it shows, from its outer edge, plus `windowCorner` over the window's edge to
+            // fill its rounded corners (not while expanded: it covers that anyway).
+            let outer = placement == .left ? window.minX - sideWidth : window.maxX + sideWidth
+            let pw = expanding ? sw : sw + windowCorner
+            let panel = CGRect(x: placement == .left ? outer : outer - pw, y: window.minY, width: pw, height: window.height)
+            let shown = expanding ? NSRect(origin: .zero, size: panel.size) : dockedGlass(placement, width: sw, height: panel.height)
+            return BarFrame(panel: panel, overlay: false, radius: 12, glassShown: shown, glassHidden: shown)
+        }
+        if placement.isSide {
+            // Floating over the window's edge, flush with its top, side and bottom: the spot the docked sidebar
+            // takes (a pair's area starts where the docked sidebar's outer edge was), so the rows don't shift
+            // when it switches. The panel reaches from the window's edge, so a slide comes out of it.
+            let panel = CGRect(x: placement == .left ? window.minX : window.maxX - sw, y: window.minY,
+                               width: sw, height: max(100, window.height))
+            let shown = NSRect(x: 0, y: 0, width: sw, height: panel.height)
+            // Parked 8 pt past the panel's edge: the glass draws a rim just outside its bounds, which
+            // otherwise showed as a 1 px dark line on the window's edge.
+            let hidden = shown.offsetBy(dx: placement == .left ? -(sw + 8) : sw + 8, dy: 0)
+            return BarFrame(panel: panel, overlay: true, radius: 12, glassShown: shown, glassHidden: hidden)
+        }
+        let h = barHeight
+        var top = window.minY - h
+        if let visibleTop { top = max(top, visibleTop) }
+        if autoHide || top > window.minY - h {
+            // A pill over the window's top edge. The panel reaches up to the window's top edge, so a slide
+            // comes down out of it.
+            let inset: CGFloat = 4
+            let panel = CGRect(x: window.minX + 8, y: window.minY, width: max(120, window.width - 16), height: h + inset)
+            let shown = NSRect(x: 0, y: 0, width: panel.width, height: h)
+            return BarFrame(panel: panel, overlay: true, radius: h / 2, glassShown: shown,
+                            glassHidden: shown.offsetBy(dx: 0, dy: h + inset + 8))      // past the edge, rim included
+        }
+        // Above the window, plus `windowCorner` over its top edge. Square bottom corners where it meets the
+        // window: the glass runs on past the panel's bottom edge.
+        let panel = CGRect(x: window.minX, y: top, width: window.width, height: h + windowCorner)
+        let shown = NSRect(x: 0, y: -squareOverrun, width: panel.width, height: panel.height + squareOverrun)
+        return BarFrame(panel: panel, overlay: false, radius: 12, glassShown: shown, glassHidden: shown)
+    }
+}
