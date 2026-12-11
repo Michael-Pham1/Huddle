@@ -490,6 +490,19 @@ final class SidebarSizeButton: NSView {
     }
 }
 
+/// The in-place group name field and its field editor: like everything on the bar, clicking them mustn't
+/// bring the bar in front of the app window (see `BarContent`).
+final class BarTextField: NSTextField {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering(); super.mouseDown(with: event) }
+}
+final class BarFieldEditor: NSTextView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering(); super.mouseDown(with: event) }
+}
+
 /// The icons-only sidebar's strip: reports the pointer entering or moving over it (to expand the sidebar)
 /// without taking any clicks.
 final class HoverZone: NSView {
@@ -759,7 +772,7 @@ final class TabView: NSView, NSViewToolTipOwner {
         // The active tab's fill is the bar's sliding highlight; tabs only draw a hover fill.
         if hovering && !active && !shown {
             NSColor.labelColor.withAlphaComponent(0.07).setFill()
-            let r = vertical && kind == .app ? bounds.insetBy(dx: TabBar.rowFillInset.width, dy: TabBar.rowFillInset.height) : bounds
+            let r = vertical && kind != .name ? bounds.insetBy(dx: TabBar.rowFillInset.width, dy: TabBar.rowFillInset.height) : bounds
             NSBezierPath(roundedRect: r, xRadius: tabRadius, yRadius: tabRadius).fill()
         }
         guard buttonsShown else { return }
@@ -875,7 +888,7 @@ final class TabView: NSView, NSViewToolTipOwner {
 
 // MARK: - Tab bar (a glass strip that sits on top of the group's window)
 
-final class TabBar: NSPanel {
+final class TabBar: NSPanel, NSTextFieldDelegate {
     var needsOrder = true
     weak var group: TabGroup?
     var isAnimatingIn: Bool { alphaValue > 0 && alphaValue < 1 }
@@ -916,6 +929,8 @@ final class TabBar: NSPanel {
     // the glass is then `hoverW` wide and the panel floats above the window.
     private let hoverZone = HoverZone()
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
+    private var nameField: NSTextField?      // renaming the group in place, over its name
+    private let nameBox = FillView()         // the field's rounded background, with room around the text
     /// At the sidebar's bottom: set its width to icons only, the narrowest with names, or the narrowest with
     /// window titles. Stacked in the icons-only strip, side by side otherwise.
     private let sizeButtons = [
@@ -1001,7 +1016,9 @@ final class TabBar: NSPanel {
         container.addSubview(pairOutline)
         container.addSubview(highlight)
     }
-    override var canBecomeKey: Bool { false }
+    /// Only while the group's name is being edited in place (it needs the keyboard). The panel stays
+    /// non-activating, so the group's app stays the active app.
+    override var canBecomeKey: Bool { nameField != nil }
     override var canBecomeMain: Bool { false }
 
     static func roundedMask(radius: CGFloat) -> NSImage {
@@ -1224,7 +1241,8 @@ final class TabBar: NSPanel {
             }
         }
         let n = CGFloat(tabViews.count)
-        let addH: CGFloat = compact ? 26 : 30
+        // "Add App" is as tall as an app row, so its hover fill is the same squarish shape.
+        var addH: CGFloat = compact ? 32 : 40
         var h: CGFloat = compact ? 32 : 40
         // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
         // expanded, so the rows don't move), side by side otherwise.
@@ -1235,6 +1253,7 @@ final class TabBar: NSPanel {
         let avail = y - 8 - addH - gap - footer
         if n > 0, n * (h + gap) > avail { h = max(compact ? 24 : 30, floor(avail / n - gap)) }
         rowH = h
+        addH = h
         // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
         // outer edge, instead of stretching into a wide rectangle while the sidebar is dragged wider or
         // narrower.
@@ -1263,6 +1282,9 @@ final class TabBar: NSPanel {
             nameDivider.frame = NSRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
             nameView.isHidden = false
             nameView.frame = NSRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
+        }
+        if let nameField {
+            if let nameView, !nameView.isHidden { placeNameField(nameField, over: nameView) } else { endRename(save: true) }
         }
         let current = sideWidth < sidebarMinNamed ? 0 : sideWidth < sidebarMinTitles ? 1 : 2
         let vertical = iconOnly
@@ -1565,13 +1587,18 @@ final class TabBar: NSPanel {
     private func expand() {
         guard !expanding, let f = lastWindowFrame, let g = group else { return }
         // Shrink a docked sidebar's glass to its strip first (the rest is behind the window anyway), then
-        // float the panel above the window, so nothing shows over the window until the glass grows.
+        // stack the panel just above the window, so nothing shows over the window until the glass grows.
+        // The flush makes the window server draw the narrow glass before the panel moves up.
+        // It stays at the normal level: switching a glass panel's level (floating → normal) makes the glass
+        // re-render a shade darker for about half a second (measured), which showed as a flash as it collapsed.
         expanding = true
         hoverW = sideWidth
         outsideSince = nil
         position(for: f, g)
-        level = .floating
-        orderFrontRegardless()
+        if docked, let wid = g.activeWID {
+            CATransaction.flush()
+            order(.above, relativeTo: Int(wid))
+        }
         animate(to: sidebarExpanded)
     }
 
@@ -1592,7 +1619,8 @@ final class TabBar: NSPanel {
         let now = CACurrentMediaTime()
         // Collapse once the pointer has been off the glass for 0.15 s, but not mid-click, mid-drag or
         // while one of its menus is open.
-        let busy = NSEvent.pressedMouseButtons != 0 || draggingTab != nil || RunLoop.current.currentMode == .eventTracking
+        let busy = NSEvent.pressedMouseButtons != 0 || draggingTab != nil || nameField != nil
+            || RunLoop.current.currentMode == .eventTracking
         if pointer(in: background.frame.insetBy(dx: -2, dy: -2)) || busy {
             outsideSince = nil
         } else if expandTarget > sideWidth {
@@ -1620,10 +1648,8 @@ final class TabBar: NSPanel {
         guard expanding else { return }
         expanding = false
         hoverW = 0
-        if level == .floating && dropOverlay == nil {
-            level = .normal
-            if docked, isVisible, let wid = group?.activeWID { order(.below, relativeTo: Int(wid)) }
-        }
+        // Back behind the window before the glass reaches behind it again (order first, glass after).
+        if docked, isVisible, level == .normal, let wid = group?.activeWID { order(.below, relativeTo: Int(wid)) }
         needsOrder = true
         if let f = lastWindowFrame, let g = group { position(for: f, g) }
     }
@@ -1683,7 +1709,80 @@ final class TabBar: NSPanel {
             hint.animator().alphaValue = on ? 1 : 0
         }
     }
+    // MARK: Renaming in place
+
+    /// A sidebar showing the group's name: edit it right there. Return saves, Esc cancels, clicking
+    /// anywhere else saves. Returns false when there's no name on screen to edit (use the dialog).
+    func beginRename() -> Bool {
+        guard vertical, nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
+        let f = BarTextField(string: g.title ?? "")
+        f.placeholderString = "Group name"
+        f.font = .systemFont(ofSize: Prefs.style == .compact ? 11 : 12, weight: .bold)
+        f.isBezeled = false
+        f.isBordered = false
+        f.drawsBackground = false
+        f.focusRingType = .none
+        nameBox.color = NSColor.labelColor.withAlphaComponent(0.08)
+        nameBox.borderColor = NSColor.labelColor.withAlphaComponent(0.12)
+        nameBox.borderWidth = 1
+        nameBox.radius = 7
+        container.addSubview(nameBox)
+        f.cell?.isScrollable = true
+        f.cell?.wraps = false
+        f.cell?.usesSingleLineMode = true
+        f.delegate = self
+        container.addSubview(f)
+        nameField = f
+        nameView.alphaValue = 0
+        placeNameField(f, over: nameView)
+        makeKey()
+        makeFirstResponder(f)
+        f.currentEditor()?.selectAll(nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(renameLostKey), name: NSWindow.didResignKeyNotification, object: self)
+        return true
+    }
+
+    private lazy var barFieldEditor: BarFieldEditor = {
+        let e = BarFieldEditor()
+        e.isFieldEditor = true
+        return e
+    }()
+    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
+        object is BarTextField ? barFieldEditor : super.fieldEditor(createFlag, for: object)
+    }
+
+    private func placeNameField(_ f: NSTextField, over n: NSView) {
+        // The box spans the name's row with 10 pt of room either side of the text and 6 pt above and below.
+        let th = f.intrinsicContentSize.height
+        let box = NSRect(x: n.frame.minX + 2, y: (n.frame.midY - (th + 12) / 2).rounded(), width: max(40, n.frame.width - 4), height: th + 12)
+        nameBox.frame = box
+        f.frame = NSRect(x: box.minX + 10, y: box.minY + 6, width: max(20, box.width - 20), height: th)
+    }
+
+    @objc private func renameLostKey() { endRename(save: true) }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
+        if sel == #selector(NSResponder.insertNewline(_:)) { endRename(save: true); return true }
+        if sel == #selector(NSResponder.cancelOperation(_:)) { endRename(save: false); return true }
+        return false
+    }
+
+    private func endRename(save: Bool) {
+        guard let f = nameField else { return }
+        nameField = nil              // first: everything below can come back here
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: self)
+        let text = f.stringValue
+        f.delegate = nil
+        f.removeFromSuperview()
+        nameBox.removeFromSuperview()
+        nameView?.alphaValue = 1
+        guard let g = group else { return }
+        if save { Huddle.shared.setTitle(g, text) }
+        Huddle.shared.focusGroupApp(g)
+    }
+
     func hide() {
+        endRename(save: true)
         collapseNow()
         if isVisible { orderOut(nil) }
         needsOrder = true
@@ -3422,7 +3521,28 @@ final class Huddle: NSObject, NSMenuDelegate {
     }
 
     /// Asks for a group name. An empty name goes back to listing the apps.
+    /// Saves a group's name (blank = no name: the bar lists the apps).
+    func setTitle(_ g: TabGroup, _ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let new = t.isEmpty ? nil : t
+        guard new != g.title else { return }
+        g.title = new
+        g.bar.invalidate()
+        save()
+        refreshAll()
+    }
+
+    /// Hands the keyboard back to the group's app (after renaming).
+    func focusGroupApp(_ g: TabGroup) {
+        guard let app = Apps.running(g.activeBid) else { return }
+        app.activate()
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
+                                     kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
+
     func rename(_ g: TabGroup) {
+        // A sidebar showing the name edits it in place; otherwise (top bar, icons only) a dialog.
+        if g.placement.isSide, g.bar.beginRename() { return }
         let alert = NSAlert()
         alert.messageText = "Rename group"
         alert.informativeText = g.members.map(Apps.name).joined(separator: ", ")
@@ -3591,13 +3711,20 @@ final class Huddle: NSObject, NSMenuDelegate {
         let m = NSMenu()
         let apps = Apps.candidates(excluding: Set(g.members))
         if apps.isEmpty { m.addItem(disabledItem("No other apps are open")) }
-        for a in apps {
-            guard let b = a.bundleIdentifier else { continue }
-            var title = a.localizedName ?? b
-            if let other = group(containing: b) { title += "  (moves from \(other.name))" }
-            m.addItem(ActionItem(title, image: a.icon.map(Apps.small)) { [weak g] in
+        func item(_ a: NSRunningApplication, _ b: String) -> NSMenuItem {
+            ActionItem(a.localizedName ?? b, image: a.icon.map(Apps.small)) { [weak g] in
                 if let g { Huddle.shared.add(b, to: g) }
-            })
+            }
+        }
+        // Apps in no group first, then the ones in other groups, under a heading per group (adding one
+        // moves it here).
+        for a in apps { if let b = a.bundleIdentifier, group(containing: b) == nil { m.addItem(item(a, b)) } }
+        for other in groups where other !== g {
+            let inIt = apps.filter { $0.bundleIdentifier.map { other.members.contains($0) } ?? false }
+            guard !inIt.isEmpty else { continue }
+            if m.items.count > 0 { m.addItem(.separator()) }
+            m.addItem(.sectionHeader(title: "Move from \(other.name)"))
+            for a in inIt { m.addItem(item(a, a.bundleIdentifier!)) }
         }
         m.addItem(.separator())
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
@@ -3627,8 +3754,14 @@ final class Huddle: NSObject, NSMenuDelegate {
         return m
     }
 
+    /// A group in the menu bar menu: go to it (its current tab) or straight to one of its tabs. Nothing else;
+    /// editing a group lives on its tabs' right-click menu.
     private func groupMenu(_ g: TabGroup) -> NSMenu {
         let m = NSMenu()
+        m.addItem(ActionItem("Go to \(g.name)") { [weak g] in
+            if let g { Huddle.shared.switchTo(g, g.active, activate: true) }
+        })
+        m.addItem(.separator())
         for (i, bid) in g.members.enumerated() {
             var title = Apps.name(bid)
             if let badge = DockBadges.current[bid] { title += badge.isEmpty ? "  •" : "  (\(badge))" }
@@ -3638,15 +3771,6 @@ final class Huddle: NSObject, NSMenuDelegate {
                 if let g { Huddle.shared.switchTo(g, i, activate: true) }
             })
         }
-        if let bid = g.activeBid {
-            m.addItem(.separator())
-            addSplitItems(m, g, for: bid)
-        }
-        m.addItem(.separator())
-        m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
-        m.addItem(ActionItem(g.title == nil ? "Name Group…" : "Rename…") { [weak g] in if let g { Huddle.shared.rename(g) } })
-        m.addItem(submenuItem("Add App", addMenu(g)))
-        m.addItem(ActionItem("Ungroup") { [weak g] in if let g { Huddle.shared.dissolve(g) } })
         return m
     }
 
@@ -3666,9 +3790,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         let frontBid = fb == me ? nil : fb
         menu.addItem(ActionItem("New Group…") { GroupEditor.show(editing: nil, preselect: frontBid) })
         if let frontBid {
-            if let fg = group(containing: frontBid) {
-                menu.addItem(submenuItem("Add App to \(fg.name)", addMenu(fg)))
-            } else if !groups.isEmpty {
+            if group(containing: frontBid) == nil, !groups.isEmpty {
                 let sub = NSMenu()
                 for g in groups {
                     sub.addItem(ActionItem(g.name, image: Apps.icon(g.activeBid ?? "")) { [weak g] in
@@ -3704,7 +3826,6 @@ final class Huddle: NSObject, NSMenuDelegate {
             Prefs.autoHide.toggle()
             Huddle.shared.applyBarSettings(autoHideWas: was)
         })
-        barMenu.addItem(disabledItem("Shows tabs when the pointer touches the window's edge"))
         barMenu.addItem(ActionItem("Fade", state: Prefs.revealStyle == .fade ? .on : .off) {
             Prefs.revealStyle = .fade; Huddle.shared.applyBarSettings()
         })
@@ -3717,22 +3838,21 @@ final class Huddle: NSObject, NSMenuDelegate {
         })
         // Tab Position: Top / Left / Right for the current group (the one holding the app you were using).
         if !groups.isEmpty {
+            // Right in the Tab Bar menu, under a heading naming the group they apply to.
             barMenu.addItem(.separator())
-            let position = NSMenu()
             if let fg = frontBid.flatMap({ group(containing: $0) }) {
-                position.addItem(disabledItem(fg.name))
+                barMenu.addItem(.sectionHeader(title: "Tab Position for \(fg.name)"))
                 for (p, title) in [(TabPlacement.top, "Top"), (.left, "Left"), (.right, "Right")] {
-                    position.addItem(ActionItem(title, state: fg.placement == p ? .on : .off) { [weak fg] in
+                    barMenu.addItem(ActionItem(title, state: fg.placement == p ? .on : .off) { [weak fg] in
                         if let fg { Huddle.shared.setPlacement(fg, p) }
                     })
                 }
             } else {
-                position.addItem(disabledItem("Click a grouped app first"))
+                barMenu.addItem(.sectionHeader(title: "Tab Position"))
+                barMenu.addItem(disabledItem("Click a grouped app first"))
             }
-            barMenu.addItem(submenuItem("Tab Position", position))
         }
         menu.addItem(submenuItem("Tab Bar", barMenu))
-        menu.addItem(disabledItem("⌘J / ⌘K: previous / next tab"))
         let enabled = SMAppService.mainApp.status == .enabled
         menu.addItem(ActionItem("Open at Login", state: enabled ? .on : .off) {
             do {
