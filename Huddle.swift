@@ -124,7 +124,12 @@ var tabRadius: CGFloat { Prefs.style == .compact ? 6 : 8 }
 /// Space kept free above each group window for the tab strip (none when it auto-hides over the window).
 var reservedSpace: CGFloat { Prefs.autoHide ? 0 : barHeight }
 /// How far the bar extends down *behind* the app window, filling in its rounded top corners.
-var cornerFill: CGFloat { Prefs.autoHide ? 0 : 40 }
+/// (It used to reach 40 pt behind the window; the bar now sits above every app window, so it can't.)
+var cornerFill: CGFloat { 0 }
+/// How round app windows' corners are (macOS doesn't say for another app's window). The bar's glass
+/// reaches this far over the window and fills just the sliver outside the window's rounded corner, next to
+/// the tabs (see TabBar.updateCornerMask).
+let windowCorner: CGFloat = 16
 
 /// Sidebar widths. Below `sidebarMinNamed` a resize snaps to the icons-only strip.
 let sidebarIconsOnly: CGFloat = 52
@@ -344,6 +349,17 @@ enum Screens {
         return r
     }
     /// Window IDs on the current Space, front to back.
+    /// Normal-level windows on screen, front to back, with their frames (window server, AX coordinates).
+    static func windowStack() -> [(id: CGWindowID, pid: pid_t, frame: CGRect)] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return list.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let d = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: d) else { return nil }
+            return (id, pid, r)
+        }
+    }
+
     static func windowOrder() -> [CGWindowID] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
         return list.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value }
@@ -979,6 +995,9 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var glassShown = NSRect.zero
     private var glassHidden = NSRect.zero
     private(set) var revealed = true
+    /// Stacked above its window(s): floating over them (Auto-Hide, or a split in a sidebar group), or
+    /// expanded on hover.
+    var floatsAbove: Bool { overlayMode || expanding }
     // Hover to expand: an icons-only sidebar grows to `sidebarExpanded` over the window while the pointer
     // rests on it. `expanding` = laid out for it (from the first frame out to the last frame back in);
     // the glass is then `hoverW` wide and the panel floats above the window.
@@ -1028,6 +1047,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         background = Self.makeGlass(c, radius: 12)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: barHeight + cornerFill),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        // Above every app window, always, and never re-levelled: activating an app lifts its windows over
+        // everything at the normal level, which made floating tabs flicker under the new tab. (Changing a
+        // glass panel's level makes the glass re-render; see AGENTS.md.)
+        level = .floating
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -1292,7 +1315,63 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         collapseNow()
         guard placement.isSide, abs(w - sideWidth) >= 0.5 else { return }
         sideWidth = w
+        if !overlayMode {
+            // The outer edge stays put; the panel and its glass follow the new width.
+            var r = frame
+            let pw = w + windowCorner
+            if placement == .left { r.size.width = pw } else { r.origin.x = r.maxX - pw; r.size.width = pw }
+            setFrame(r, display: true)
+            glassShown = dockedGlass(width: w, height: r.height)
+            glassHidden = glassShown
+            background.frame = glassShown
+            updateCornerMask()
+        }
         layoutTabs()
+    }
+
+    /// A docked sidebar's glass: square on the window's side (it runs on past the panel's edge there, which
+    /// clips it), rounded on the outside.
+    private func dockedGlass(width w: CGFloat, height h: CGFloat) -> NSRect {
+        NSRect(x: placement == .left ? 0 : -14, y: 0, width: w + windowCorner + 14, height: h)
+    }
+
+    /// Trims the panel to the tabs plus, where they meet the window, the slivers outside the window's two
+    /// rounded corners there, so the glass fills those corners instead of showing what's behind. None while
+    /// the bar floats over the window or is expanded on hover.
+    private func updateCornerMask() {
+        root.wantsLayer = true
+        let b = root.bounds
+        let r = windowCorner
+        guard !overlayMode, !expanding, b.width > r, b.height > r else { root.layer?.mask = nil; return }
+        let p = CGMutablePath()
+        // A sliver: the square corner, along both edges for r, and the window's arc between them.
+        func notch(corner c: CGPoint, center o: CGPoint, from a0: CGFloat, to a1: CGFloat) {
+            p.move(to: c)
+            p.addArc(center: o, radius: r, startAngle: a0, endAngle: a1, clockwise: false)
+            p.closeSubpath()
+        }
+        let hp = CGFloat.pi / 2
+        if placement == .top {
+            p.addRect(CGRect(x: 0, y: r, width: b.width, height: b.height - r))
+            notch(corner: CGPoint(x: 0, y: r), center: CGPoint(x: r, y: 0), from: hp, to: 2 * hp)
+            notch(corner: CGPoint(x: b.width, y: r), center: CGPoint(x: b.width - r, y: 0), from: 0, to: hp)
+        } else if placement == .left {
+            let e = b.width - r                       // the window's left edge
+            p.addRect(CGRect(x: 0, y: 0, width: e, height: b.height))
+            notch(corner: CGPoint(x: e, y: b.height), center: CGPoint(x: e + r, y: b.height - r), from: hp, to: 2 * hp)
+            notch(corner: CGPoint(x: e, y: 0), center: CGPoint(x: e + r, y: r), from: 2 * hp, to: 3 * hp)
+        } else {
+            p.addRect(CGRect(x: r, y: 0, width: b.width - r, height: b.height))   // the window's right edge is at x = r
+            notch(corner: CGPoint(x: r, y: b.height), center: CGPoint(x: 0, y: b.height - r), from: 0, to: hp)
+            notch(corner: CGPoint(x: r, y: 0), center: CGPoint(x: 0, y: r), from: 3 * hp, to: 4 * hp)
+        }
+        let m = (root.layer?.mask as? CAShapeLayer) ?? CAShapeLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        m.frame = b
+        m.path = p
+        CATransaction.commit()
+        root.layer?.mask = m
     }
 
     /// The part of the panel the sidebar shows in: `sideWidth` wide, at the panel's outer edge. The rest
@@ -1543,13 +1622,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 l.preferredMaxLayoutWidth = max(0, o.bounds.width - 8)
                 layoutDropLabel(o)
             }
-            level = .floating                 // show above the window being dragged
             alphaValue = 1
             orderFrontRegardless()
         } else if let o = dropOverlay {
             o.removeFromSuperview()
             dropOverlay = nil
-            level = .normal
             needsOrder = true
         }
     }
@@ -1575,14 +1652,14 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let radius: CGFloat
         var shown: NSRect, hidden: NSRect // the glass inside the panel (Cocoa coordinates, y up)
         if placement.isSide && !g.autoHides {
-            let behind = max(0, min(sidebarReach - sideWidth, windowFrame.width - 16))
-            ax = CGRect(x: placement == .left ? windowFrame.minX - sideWidth : windowFrame.maxX - behind,
-                        y: windowFrame.minY, width: sideWidth + behind, height: windowFrame.height)
+            // Exactly as wide as it shows, from its outer edge (wider over the window while expanded on hover).
+            let outer = placement == .left ? windowFrame.minX - sideWidth : windowFrame.maxX + sideWidth
+            // Plus the corner fill over the window's edge, except while expanded (it covers that anyway).
+            let pw = expanding ? sw : sw + windowCorner
+            ax = CGRect(x: placement == .left ? outer : outer - pw, y: windowFrame.minY, width: pw, height: windowFrame.height)
             overlay = false
             radius = 12
-            // Expanding on hover: just the sidebar's glass, growing from its outer edge over the window.
-            shown = expanding ? NSRect(x: placement == .left ? 0 : ax.width - sw, y: 0, width: sw, height: ax.height)
-                              : NSRect(origin: .zero, size: ax.size)
+            shown = expanding ? NSRect(origin: .zero, size: ax.size) : dockedGlass(width: sw, height: ax.height)
             hidden = shown
         } else if placement.isSide {
             // Floating over the window's edge (Auto-Hide, or a split showing), flush with the window's top,
@@ -1612,8 +1689,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 shown = NSRect(x: 0, y: 0, width: ax.width, height: h)
                 hidden = shown.offsetBy(dx: 0, dy: h + inset + 8)     // past the edge, rim included
             } else {
-                ax = CGRect(x: windowFrame.minX, y: top, width: windowFrame.width, height: h + cornerFill)
-                shown = NSRect(origin: .zero, size: ax.size)
+                // Plus the corner fill over the window's top edge. Square bottom corners where it meets the
+                // window: the glass runs on past the panel's bottom edge, which clips it.
+                ax = CGRect(x: windowFrame.minX, y: top, width: windowFrame.width, height: h + windowCorner)
+                shown = NSRect(x: 0, y: -14, width: ax.width, height: ax.height + 14)
                 hidden = shown
             }
             radius = overlay ? h / 2 : 12
@@ -1638,6 +1717,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             layoutTabs()
             updateHint(animated: false)
         }
+        updateCornerMask()
         return overlay || expanding
     }
 
@@ -1652,6 +1732,21 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     private func pointer(in r: NSRect) -> Bool {
         convertToScreen(root.convert(r, to: nil)).contains(NSEvent.mouseLocation)
+    }
+
+    /// A click on the strip (picking a tab) starts the expand delay over, so clicking through tabs doesn't
+    /// set off the expansion mid-pick. It expands 0.75 s after the last click if the pointer stays.
+    override func sendEvent(_ event: NSEvent) {
+        if !expanding, placement.isSide, [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+            expandWork?.cancel()
+            expandWork = nil
+        }
+        super.sendEvent(event)
+        // The delay starts counting again once the button is up (a click's mouse-up; a tab drag's is taken
+        // by its own loop, and the next pointer move restarts it instead).
+        if !expanding, placement.isSide, [.leftMouseUp, .rightMouseUp, .otherMouseUp].contains(event.type) {
+            DispatchQueue.main.async { [weak self] in self?.hoverBegan() }
+        }
     }
 
     /// The pointer is on the icons-only strip: expand once it has rested there for 0.75 s.
@@ -1681,7 +1776,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         hoverW = sideWidth
         outsideSince = nil
         position(for: f, g)
-        if docked, let wid = g.activeWID {
+        if docked, level == .normal, let wid = g.activeWID {
             CATransaction.flush()
             order(.above, relativeTo: Int(wid))
         }
@@ -1869,6 +1964,25 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         Huddle.shared.focusGroupApp(g)
     }
 
+    /// Hidden while another window covers the group's window next to the tabs (see Huddle.updateOcclusion).
+    /// While hidden it also lets every click through (a hidden panel still took the clicks meant for the
+    /// tabs under it, e.g. the other group's at the same spot), and coming back it goes in front of other
+    /// groups' bars.
+    private(set) var occluded = false
+    func setOccluded(_ on: Bool) {
+        guard on != occluded else { return }
+        occluded = on
+        if on { collapseNow() }
+        root.isHidden = on
+        super.ignoresMouseEvents = on || wantsMouseIgnored
+        if !on, isVisible { orderFrontRegardless() }
+    }
+    private var wantsMouseIgnored = false
+    override var ignoresMouseEvents: Bool {
+        get { super.ignoresMouseEvents }
+        set { wantsMouseIgnored = newValue; super.ignoresMouseEvents = newValue || occluded }
+    }
+
     func hide() {
         endRename(save: true)
         collapseNow()
@@ -1876,6 +1990,174 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         needsOrder = true
     }
     func invalidate() { layoutKey = "" }
+}
+
+// MARK: - Split animations
+
+/// Huddle can't animate other apps' windows (moving them frame by frame through Accessibility is jumpy,
+/// and hiding is instant), so when a split starts, ends, comes back or swaps with another tab, it covers
+/// the group's windows with cards (the app's icon on a window-coloured card) that slide and resize from
+/// the old layout to the new one, while the real windows change underneath. Then the cards fade away.
+/// A floating panel that's never re-levelled (see the glass level gotcha) and ignores the mouse.
+final class SplitCurtain {
+    static let shared = SplitCurtain()
+    static let duration: TimeInterval = 0.4
+    private let panel: NSPanel
+    private var cards: [String: NSView] = [:]
+    private var generation = 0
+    private var animDone = false
+    private var windowsReady = false
+    private(set) var playing = false
+
+    private init() {
+        panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
+        panel.contentView = NSView()
+        panel.contentView?.wantsLayer = true
+    }
+
+    /// `before`/`after`: each app on screen and its window's frame (AX coordinates), before and after the
+    /// change. Apps in both move and resize; leaving ones slide out toward their side and fade; arriving
+    /// ones slide in from their side (or fade in, if they fill the frame).
+    func play(before: [String: CGRect], after: [String: CGRect]) {
+        stop()
+        let all = Array(before.values) + Array(after.values)
+        guard var union = all.first else { return }
+        for r in all { union = union.union(r) }
+        generation += 1
+        playing = true
+        animDone = false
+        windowsReady = false
+        let screen = Screens.flip(union)
+        panel.setFrame(screen, display: false)
+        panel.alphaValue = 1
+        guard let root = panel.contentView else { return }
+        root.subviews.forEach { $0.removeFromSuperview() }
+        cards = [:]
+        // AX → the panel's own coordinates (y up).
+        func local(_ r: CGRect) -> NSRect {
+            NSRect(x: r.minX - union.minX, y: union.maxY - r.maxY, width: r.width, height: r.height)
+        }
+        let mid = union.midX
+        // Off to the side the window is on, by 40% of its width.
+        func slid(_ r: CGRect) -> NSRect {
+            let l = local(r)
+            return l.offsetBy(dx: (r.midX < mid ? -1 : 1) * r.width * 0.4, dy: 0)
+        }
+        let fills = { (r: CGRect) in abs(r.width - union.width) < 2 }
+        // A plain backdrop over the whole area for the whole animation, so the real windows (which change
+        // right away underneath) only show once the cards have arrived and everything fades.
+        let backdrop = NSView(frame: local(union))
+        backdrop.wantsLayer = true
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            backdrop.layer?.backgroundColor = NSColor.windowBackgroundColor.blended(withFraction: 0.18, of: .black)?.cgColor
+        }
+        backdrop.layer?.cornerRadius = 16
+        root.addSubview(backdrop)
+        var leaving: [(NSView, NSRect)] = [], moving: [(NSView, NSRect)] = [], arriving: [(NSView, NSRect)] = []
+        // Leaving cards go underneath, arriving ones on top.
+        for (bid, r) in before where after[bid] == nil {
+            let c = Self.card(bid, frame: local(r))
+            root.addSubview(c)
+            leaving.append((c, fills(r) ? local(r) : slid(r)))
+        }
+        for (bid, r) in before where after[bid] != nil {
+            let c = Self.card(bid, frame: local(r))
+            root.addSubview(c)
+            moving.append((c, local(after[bid]!)))
+        }
+        for (bid, r) in after where before[bid] == nil {
+            let c = Self.card(bid, frame: fills(r) ? local(r).insetBy(dx: r.width * 0.02, dy: r.height * 0.02) : slid(r))
+            c.alphaValue = 0
+            root.addSubview(c)
+            arriving.append((c, local(r)))
+        }
+        panel.orderFrontRegardless()
+        // Draw the cover now, before the caller unhides any app: otherwise the apps can show for a frame
+        // before the cards do.
+        panel.display()
+        CATransaction.flush()
+        let gen = generation
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = Self.duration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            ctx.allowsImplicitAnimation = true
+            for (c, to) in leaving { c.animator().frame = to; c.animator().alphaValue = 0 }
+            for (c, to) in moving { c.animator().frame = to }
+            for (c, to) in arriving { c.animator().frame = to; c.animator().alphaValue = 1 }
+        }, completionHandler: { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.animDone = true
+            self.finishIfReady(gen)
+        })
+        // If the windows never report ready, uncover them anyway.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.windowsReady = true
+            self.finishIfReady(gen)
+        }
+    }
+
+    /// The real windows are in place (the old tab is hidden): fade the cards once they've arrived.
+    func windowsInPlace() {
+        guard playing else { return }
+        let gen = generation
+        // A moment for the apps to draw at their new size.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.windowsReady = true
+            self.finishIfReady(gen)
+        }
+    }
+
+    private func finishIfReady(_ gen: Int) {
+        guard playing, generation == gen, animDone, windowsReady else { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.12
+            panel.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.stop()
+        })
+    }
+
+    func stop() {
+        generation += 1
+        playing = false
+        panel.orderOut(nil)
+        panel.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        cards = [:]
+    }
+
+    private static func card(_ bid: String, frame: NSRect) -> NSView {
+        let v = NSView(frame: frame)
+        v.wantsLayer = true
+        guard let l = v.layer else { return v }
+        var bg = NSColor.windowBackgroundColor.cgColor, border = NSColor.separatorColor.cgColor
+        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
+            bg = NSColor.windowBackgroundColor.cgColor
+            border = NSColor.separatorColor.cgColor
+        }
+        l.backgroundColor = bg
+        l.cornerRadius = 16
+        l.borderWidth = 1
+        l.borderColor = border
+        l.masksToBounds = true
+        let icon = NSImageView(image: Apps.icon(bid) ?? NSImage())
+        icon.imageScaling = .scaleProportionallyUpOrDown
+        icon.translatesAutoresizingMaskIntoConstraints = true
+        icon.autoresizingMask = [.minXMargin, .maxXMargin, .minYMargin, .maxYMargin]
+        icon.frame = NSRect(x: (frame.width - 72) / 2, y: (frame.height - 72) / 2, width: 72, height: 72)
+        v.addSubview(icon)
+        return v
+    }
 }
 
 // MARK: - Group model
@@ -1934,6 +2216,7 @@ final class TabGroup {
     /// The focused tab is a side of the split, and both sides are on screen.
     var isSplitShowing: Bool { split?.contains(activeBid) == true && splitUsable }
     var pairShown = false          // whether the windows were last laid out as a pair (see refresh)
+    var onScreen: [String: CGRect] = [:]   // the windows refresh last saw on screen (AX frames), for SplitCurtain
     /// The members on screen: both sides of a showing split, or just the active tab.
     var shownMembers: [String] {
         if isSplitShowing, let s = split { return [s.left, s.right] }
@@ -2384,6 +2667,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             let order = Screens.windowOrder()
             for g in busy { refresh(g, order: order) }
         }
+        updateOcclusion()
         if tick % 5 == 0 { syncHiddenFrames() }
         // Sidebar rows show each tab's window title. The one on screen tells us when it changes; hidden
         // apps' titles change too (the Spotify web app's follows the track), so those are re-read.
@@ -2395,6 +2679,35 @@ final class Huddle: NSObject, NSMenuDelegate {
         guard trusted else { return }
         let order = Screens.windowOrder()
         for g in groups { refresh(g, order: order) }
+        updateOcclusion()
+    }
+
+    /// The tabs sit above every app window now, so a group whose window is behind another window (e.g.
+    /// another group's, at the same spot) would show its tabs over that window. A group's tabs hide while
+    /// the window edge next to them is covered by any window that isn't the group's own.
+    private func updateOcclusion() {
+        let stack = Screens.windowStack()
+        for g in groups {
+            let own = Set(g.shownWIDs)
+            guard g.bar.isVisible, let idx = stack.firstIndex(where: { own.contains($0.id) }) else { g.bar.setOccluded(false); continue }
+            let area = g.onScreen.values.reduce(CGRect.null) { $0.union($1) }
+            guard !area.isNull else { g.bar.setOccluded(false); continue }
+            let band: CGRect
+            switch g.placement {
+            case .top: band = CGRect(x: area.minX, y: area.minY, width: area.width, height: 12)
+            case .left: band = CGRect(x: area.minX, y: area.minY, width: 12, height: area.height)
+            case .right: band = CGRect(x: area.maxX - 12, y: area.minY, width: 12, height: area.height)
+            }
+            // Any of the group's own apps' windows don't count (mid-switch the new tab's window is on top
+            // before refresh knows it's the one showing).
+            let mine = Set(g.members.compactMap { Apps.running($0)?.processIdentifier })
+            let covered = stack[..<idx].contains { w in
+                guard !own.contains(w.id), !mine.contains(w.pid) else { return false }
+                let i = w.frame.intersection(band)
+                return !i.isNull && i.width * i.height > band.width * band.height * 0.3
+            }
+            g.bar.setOccluded(covered)
+        }
     }
 
     @objc private func spaceChanged() {
@@ -2830,6 +3143,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         var area = f
         var wids = [wid]
         var watched = [bid: (w, app.processIdentifier)]
+        var onScreen = [bid: f]
         if pair, let p = g.partner(of: bid), let pa = Apps.running(p), !pa.isHidden,
            let pw = window(g, p, pid: pa.processIdentifier), let pf = AX.frame(pw), let pwid = AX.windowID(pw) {
             // The other side went full screen (onto its own Space): no bar until it's back in its slot.
@@ -2837,6 +3151,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             area = f.union(pf)
             wids.append(pwid)
             watched[p] = (pw, pa.processIdentifier)
+            onScreen[p] = pf
             // Fallback for apps that don't send move/resize notifications: if a side isn't in its slot
             // once the mouse is up, fit the pair together (at most once a second).
             if settled, NSEvent.pressedMouseButtons == 0, !g.dragging, Date().timeIntervalSince(g.lastFrameFix) > 1,
@@ -2846,6 +3161,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             }
         }
         watch(g, watched)
+        g.onScreen = onScreen
         if g.placement.isSide { updateTitles(g, watched.keys.filter { g.titles[$0] == nil }) }
         g.shownWIDs = wids
         let bar = g.bar
@@ -2988,6 +3304,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         if activate {
             app.activate()
             if let w = window(g, bid, pid: app.processIdentifier) { AX.focus(w, pid: app.processIdentifier) }
+            keepBarAbove(g, app)
         }
         refreshAll()
         save()
@@ -3013,6 +3330,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         let bid = g.members[index]
         suppressUntil = Date().addingTimeInterval(0.5)
         switchTarget = bid
+        animateSplitChange(g)
         g.pairShown = g.isSplitShowing
         if wasDocked && g.isSplitShowing {
             g.holdDock = true
@@ -3031,6 +3349,18 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
         place(g, app, previous: previous, attempts: 15, activate: activate)
         save()
+    }
+
+    /// Covers a change to or from a split with the curtain's animation (see SplitCurtain). Only when a pair
+    /// is involved (before or after), the group is on the Space you're looking at, and something moves.
+    private func animateSplitChange(_ g: TabGroup) {
+        // What was on screen. An app that just quit still counts: its card slides away.
+        let before = g.onScreen.filter { Apps.running($0.key).map { !$0.isHidden } ?? true }
+        var after: [String: CGRect] = [:]
+        for b in g.shownMembers { if let r = g.slot(b) { after[b] = r } }
+        guard before.count == 2 || after.count == 2, !before.isEmpty, !after.isEmpty,
+              space(of: g) == Spaces.active, before != after else { return }
+        SplitCurtain.shared.play(before: before, after: after)
     }
 
     // MARK: Opening an app that isn't open (or has no window)
@@ -3157,7 +3487,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             // isn't left under some other app's window.
             let focusing = activate || app.isActive
             if focusing { for (b, bw) in wins where b != bid { AXUIElementPerformAction(bw, kAXRaiseAction as CFString) } }
-            if activate { app.activate(); AX.focus(w, pid: pid) }
+            if activate { app.activate(); AX.focus(w, pid: pid); keepBarAbove(g, app) }
             // Hide the old tab only now that every side is in place, so the desktop never shows through.
             hideOthers(g, except: Set(g.shownMembers), focus: focusing ? app : nil)
         } else if attempts > 0 {
@@ -3180,6 +3510,21 @@ final class Huddle: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Activating an app raises its windows above everything at the normal level, including a bar that
+    /// floats over them (Auto-Hide, a split's sidebar), which then showed under the new tab until the next
+    /// refresh put it back on top. Put it back on top over the next few frames, as the raise lands.
+    private func keepBarAbove(_ g: TabGroup, _ app: NSRunningApplication) {
+        guard let bid = app.bundleIdentifier else { return }
+        for delay in [0.0, 0.016, 0.033, 0.05, 0.075, 0.1, 0.15, 0.25] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                let bar = g.bar
+                guard bar.floatsAbove, bar.isVisible, bar.level == .normal, g.activeBid == bid || g.shownMembers.contains(bid),
+                      let w = g.windows[bid], let wid = AX.windowID(w) else { return }
+                bar.order(.above, relativeTo: Int(wid))
+            }
+        }
+    }
+
     private func hideOthers(_ g: TabGroup, except shown: Set<String>, focus app: NSRunningApplication?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
             for other in g.members where !shown.contains(other) {
@@ -3187,10 +3532,12 @@ final class Huddle: NSObject, NSMenuDelegate {
                 if let a = Apps.running(other), !a.isHidden { a.hide() }
             }
             g.holdDock = false          // the pair is in place: the sidebar can float over it now
+            SplitCurtain.shared.windowsInPlace()
             if let app, !app.isActive {
                 app.activate()
                 AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
                                              kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+                self.keepBarAbove(g, app)
             }
             self.refreshAll()
         }
