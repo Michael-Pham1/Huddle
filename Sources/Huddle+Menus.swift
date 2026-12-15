@@ -40,6 +40,9 @@ extension Huddle {
             if let g { Huddle.shared.rename(g) }
         })
         m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
+        let icon = submenuItem("Group Icon", groupIconMenu(g))
+        icon.image = GroupIcon.image(for: g)
+        m.addItem(icon)
         m.addItem(.separator())
         addSplitItems(m, g, for: bid)
         m.addItem(.separator())
@@ -52,6 +55,23 @@ extension Huddle {
         m.addItem(ActionItem("Ungroup All") { [weak g] in if let g { Huddle.shared.dissolve(g) } })
         m.addItem(.separator())
         m.addItem(submenuItem("Add App", addMenu(g)))
+        return m
+    }
+
+    /// Picks the group's icon in the switcher: its name's first letter, or a symbol.
+    func groupIconMenu(_ g: TabGroup) -> NSMenu {
+        let m = NSMenu()
+        m.addItem(ActionItem("Letter “\(GroupIcon.letter(g))”", image: GroupIcon.image(symbol: nil, letter: GroupIcon.letter(g)),
+                             state: g.symbol == nil ? .on : .off) { [weak g] in
+            if let g { Huddle.shared.setSymbol(g, nil) }
+        })
+        m.addItem(.separator())
+        for c in GroupIcon.choices {
+            m.addItem(ActionItem(c.label, image: GroupIcon.image(symbol: c.symbol, letter: ""),
+                                 state: g.symbol == c.symbol ? .on : .off) { [weak g] in
+                if let g { Huddle.shared.setSymbol(g, c.symbol) }
+            })
+        }
         return m
     }
 
@@ -107,7 +127,7 @@ extension Huddle {
             menu.addItem(disabledItem("Groups"))
             for g in groups {
                 let item = submenuItem(g.name, groupMenu(g))
-                item.image = Apps.icon(g.activeBid ?? "")
+                item.image = GroupIcon.image(for: g)
                 if g.title != nil { item.toolTip = g.members.map(Apps.name).joined(separator: ", ") }
                 menu.addItem(item)
             }
@@ -166,8 +186,9 @@ extension Huddle {
         menu.addItem(ActionItem("Quit Huddle") { NSApp.terminate(nil) })
     }
 
-    // MARK: Hotkeys (⌘J previous tab, ⌘K next tab)
-    // Only registered while a grouped app is frontmost, so ⌘J/⌘K keep working normally everywhere else.
+    // MARK: Hotkeys (⌘J previous tab, ⌘K next tab; ⌘⇧J previous group, ⌘⇧K next group)
+    // The tab keys are only registered while a grouped app is frontmost, so ⌘J/⌘K keep working normally
+    // everywhere else. The group keys work from any app (the owner's choice), while there are two groups.
 
     func registerHotKeys() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -175,13 +196,35 @@ extension Huddle {
             var hk = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &hk)
-            let step = hk.id == 1 ? -1 : 1   // ⌘J = previous (left), ⌘K = next (right)
-            DispatchQueue.main.async { Huddle.shared.cycle(step) }
+            let id = hk.id
+            DispatchQueue.main.async {
+                switch id {
+                case 1: Huddle.shared.cycle(-1)          // ⌘J = previous tab (left)
+                case 2: Huddle.shared.cycle(1)           // ⌘K = next tab (right)
+                case 3: Huddle.shared.cycleGroup(-1)     // ⌘⇧J = previous group
+                case 4: Huddle.shared.cycleGroup(1)      // ⌘⇧K = next group
+                default: break
+                }
+            }
             return noErr
         }, 1, &spec, nil, nil)
     }
 
     func updateHotKeys() {
+        let wantGroups = trusted && groups.count >= 2
+        if wantGroups == groupHotKeys.isEmpty {
+            if wantGroups {
+                for (id, key) in [(UInt32(3), kVK_ANSI_J), (UInt32(4), kVK_ANSI_K)] {
+                    var ref: EventHotKeyRef?
+                    RegisterEventHotKey(UInt32(key), UInt32(cmdKey | shiftKey), EventHotKeyID(signature: OSType(0x4855444C), id: id),
+                                        GetApplicationEventTarget(), 0, &ref)
+                    groupHotKeys.append(ref)
+                }
+            } else {
+                groupHotKeys.forEach { if let r = $0 { UnregisterEventHotKey(r) } }
+                groupHotKeys.removeAll()
+            }
+        }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let want = trusted && front.map { group(containing: $0) != nil } == true
         guard want != !hotKeys.isEmpty else { return }

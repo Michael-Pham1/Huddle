@@ -309,6 +309,25 @@ extension Huddle {
         whenSwitchedAway(from: bid, in: g) { app.terminate() }
     }
 
+    /// Goes to a group: its current tab, on its own Space.
+    func goTo(_ g: TabGroup) {
+        lastGroup = g.id
+        switchTo(g, g.active, activate: true)
+    }
+
+    /// ⌘⇧J / ⌘⇧K: the previous or next group, in the menu's order. From an app outside every group, the
+    /// first press goes back to the group you used last.
+    func cycleGroup(_ step: Int) {
+        guard trusted, !groups.isEmpty else { return }
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        if let cur = front.flatMap({ group(containing: $0) }), let i = groups.firstIndex(where: { $0 === cur }) {
+            let n = groups.count
+            goTo(groups[((i + step) % n + n) % n])
+        } else {
+            goTo(groups.first { $0.id == lastGroup } ?? groups[0])
+        }
+    }
+
     func cycle(_ step: Int) {
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               let g = group(containing: front), g.members.count > 1 else { return }

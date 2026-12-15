@@ -10,10 +10,19 @@ extension Huddle {
 
     func group(containing bid: String) -> TabGroup? { groups.first { $0.members.contains(bid) } }
 
+    /// The group's icon in every bar's switcher (nil = its name's first letter).
+    func setSymbol(_ g: TabGroup, _ symbol: String?) {
+        g.symbol = symbol
+        save()
+        for x in groups { x.bar.update(x) }
+    }
+
     /// Applies the New Group / Edit Group window.
-    func applyEditor(group g: TabGroup?, members bids: [String], title: String?, anchor: String?) {
+    func applyEditor(group g: TabGroup?, members bids: [String], title: String?, symbol: String?, anchor: String?) {
         guard bids.count >= 2 else { return }
+        defer { for x in groups { x.bar.update(x) } }     // every bar's switcher shows every group
         if let g {
+            g.symbol = symbol
             let oldActive = g.activeBid
             let removed = g.members.filter { !bids.contains($0) }
             for bid in bids where !g.members.contains(bid) { detach(bid) }   // pull from other groups
@@ -34,6 +43,7 @@ extension Huddle {
                 ?? bids.first { Apps.running($0) != nil } ?? bids[0]
             let g = TabGroup(members: bids, active: bids.firstIndex(of: anchorBid) ?? 0)
             g.title = title
+            g.symbol = symbol
             if let a = Apps.running(anchorBid), let w = AX.mainWindow(pid: a.processIdentifier), let f = AX.frame(w) {
                 g.frame = Screens.roomForBar(f, g.room)
                 AX.setFrame(w, g.frame!)

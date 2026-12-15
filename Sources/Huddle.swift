@@ -22,6 +22,9 @@ final class Huddle: NSObject, NSMenuDelegate {
     var mouseMonitor: Any?
     var lastSaved: Data?
     var hotKeys: [EventHotKeyRef?] = []
+    var groupHotKeys: [EventHotKeyRef?] = []
+    /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
+    var lastGroup: UUID?
 
     func start() {
         statusItem.button?.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "Huddle")
@@ -373,6 +376,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             }
         }
         lastFront = bid
+        if let g = group(containing: bid) { lastGroup = g.id }
         updateHotKeys()
         refreshAll()
     }
@@ -437,7 +441,8 @@ final class Huddle: NSObject, NSMenuDelegate {
         let saved = groups.map {
             SavedGroup(title: $0.title, id: $0.id, members: $0.members, active: $0.active, frame: $0.frame,
                        split: $0.split.map { [$0.left, $0.right] }, ratio: $0.split.map { Double($0.ratio) },
-                       placement: $0.placement == .top ? nil : $0.placement.rawValue, sidebarWidth: Double($0.sidebarWidth))
+                       placement: $0.placement == .top ? nil : $0.placement.rawValue, sidebarWidth: Double($0.sidebarWidth),
+                       symbol: $0.symbol)
         }
         guard let data = try? JSONEncoder().encode(saved), data != lastSaved else { return }
         UserDefaults.standard.set(data, forKey: "groups")
@@ -451,6 +456,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         groups = saved.filter { $0.members.count >= 2 }.map {
             let g = TabGroup(id: $0.id, members: $0.members, active: min(max(0, $0.active), $0.members.count - 1), frame: nil)
             g.title = $0.title
+            g.symbol = $0.symbol
             g.placement = $0.placement.flatMap(TabPlacement.init) ?? .top
             if let w = $0.sidebarWidth { g.sidebarWidth = Geometry.snapWidth(CGFloat(w)) }
             // Saved under a shorter tab bar (or none, or a narrower sidebar), the frame may reach into

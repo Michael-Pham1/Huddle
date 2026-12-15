@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 // MARK: - New Group / Edit Group window
 
-final class GroupEditor: NSObject, NSWindowDelegate {
+final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private static var current: GroupEditor?
 
     private let window: NSWindow
@@ -15,6 +15,7 @@ final class GroupEditor: NSObject, NSWindowDelegate {
     private let isNew: Bool
     private let previousApp: NSRunningApplication?
     private let nameField = NSTextField()
+    private let iconPopup = NSPopUpButton()
     private let list = NSStackView()
     private let saveButton: NSButton
     private var rows: [(bid: String, check: NSButton)] = []
@@ -46,6 +47,24 @@ final class GroupEditor: NSObject, NSWindowDelegate {
         nameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         nameField.placeholderString = "e.g. Messaging"
         nameField.stringValue = group?.title ?? ""
+        nameField.delegate = self
+
+        // The group's icon in the switcher: its name's first letter (default) or a symbol.
+        iconPopup.toolTip = "The group's icon in the group switcher"
+        iconPopup.addItem(withTitle: "Letter")
+        iconPopup.menu?.addItem(.separator())
+        for c in GroupIcon.choices {
+            iconPopup.addItem(withTitle: c.label)
+            iconPopup.lastItem?.image = GroupIcon.image(symbol: c.symbol, letter: "")
+            iconPopup.lastItem?.representedObject = c.symbol
+        }
+        if let sym = group?.symbol, let i = iconPopup.itemArray.firstIndex(where: { $0.representedObject as? String == sym }) {
+            iconPopup.selectItem(at: i)
+        }
+        updateLetterIcon()
+        let nameRow = NSStackView(views: [nameField, iconPopup])
+        nameRow.orientation = .horizontal
+        nameRow.spacing = 8
 
         let appsLabel = NSTextField(labelWithString: "Apps")
         appsLabel.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -88,11 +107,11 @@ final class GroupEditor: NSObject, NSWindowDelegate {
         let buttons = NSStackView(views: [addOther, spacer, cancel, saveButton])
         buttons.orientation = .horizontal
 
-        let content = NSStackView(views: [nameLabel, nameField, appsLabel, scroll, hint, buttons])
+        let content = NSStackView(views: [nameLabel, nameRow, appsLabel, scroll, hint, buttons])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
-        content.setCustomSpacing(16, after: nameField)
+        content.setCustomSpacing(16, after: nameRow)
         content.setCustomSpacing(12, after: hint)
         content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -105,7 +124,7 @@ final class GroupEditor: NSObject, NSWindowDelegate {
             content.topAnchor.constraint(equalTo: root.topAnchor),
             content.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             root.widthAnchor.constraint(equalToConstant: 420),
-            nameField.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
+            nameRow.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             scroll.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             scroll.heightAnchor.constraint(equalToConstant: 260),
             hint.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
@@ -158,6 +177,15 @@ final class GroupEditor: NSObject, NSWindowDelegate {
 
     @objc private func toggled() { updateSave() }
 
+    /// The Letter choice shows the letter the name starts with (or the first app's, with no name).
+    private func updateLetterIcon() {
+        let t = nameField.stringValue.trimmingCharacters(in: .whitespaces)
+        let source = t.isEmpty ? (checked.first.map(Apps.name) ?? "") : t
+        let letter = source.first.map { String($0).uppercased() } ?? "?"
+        iconPopup.item(at: 0)?.image = GroupIcon.image(symbol: nil, letter: letter)
+    }
+    func controlTextDidChange(_ obj: Notification) { updateLetterIcon() }
+
     @objc private func addOther() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
@@ -181,7 +209,7 @@ final class GroupEditor: NSObject, NSWindowDelegate {
         returnFocus = false
         window.close()
         Huddle.shared.applyEditor(group: group, members: members, title: t.isEmpty ? nil : t,
-                                  anchor: previousApp?.bundleIdentifier)
+                                  symbol: iconPopup.selectedItem?.representedObject as? String, anchor: previousApp?.bundleIdentifier)
     }
 
     @objc private func cancel() { window.close() }

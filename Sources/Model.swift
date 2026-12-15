@@ -13,6 +13,7 @@ final class TabGroup {
     var active: Int
     var frame: CGRect?             // AX coordinates of the shared window frame
     var title: String?             // your name for the group (nil = list the apps)
+    var symbol: String?            // its icon in the group switcher: an SF Symbol (nil = its name's first letter)
     var windows: [String: AXUIElement] = [:]
     var windowless: Set<String> = []   // running members with no open window
     var windowlessSince: Date?
@@ -170,4 +171,5 @@ struct SavedGroup: Codable {
     var ratio: Double?
     var placement: String?         // nil = top
     var sidebarWidth: Double?
+    var symbol: String?            // nil = the name's first letter
 }

@@ -178,6 +178,7 @@ extension Huddle {
         g.bar.hide()
         g.stopObserving()
         groups.removeAll { $0 === g }
+        for x in groups { x.bar.update(x) }      // drop it from the other bars' switchers
         save()
     }
 
@@ -202,8 +203,8 @@ extension Huddle {
     }
 
     func rename(_ g: TabGroup) {
-        // A sidebar showing the name edits it in place; otherwise (top bar, icons only) a dialog.
-        if g.placement.isSide, g.bar.beginRename() { return }
+        // A bar showing the name edits it in place; otherwise (icons-only strip, or no name yet) a dialog.
+        if g.bar.beginRename() { return }
         let alert = NSAlert()
         alert.messageText = "Rename group"
         alert.informativeText = g.members.map(Apps.name).joined(separator: ", ")

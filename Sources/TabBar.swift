@@ -54,6 +54,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
         SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
     ]
+    /// The group switcher: every group, in the menu's order, this bar's own highlighted. Shown with two or
+    /// more groups. Top bar: after the group's name, before the tabs. Sidebar: at the bottom above the width
+    /// buttons, in a row when wide and stacked in the icons-only strip.
+    private var switchButtons: [GroupSwitchButton] = []
+    private var switcherKey = ""
+    private let switcherDivider = FillView()
+    /// Sidebar: room above and below the switcher, with its line halfway.
+    private let switcherPad: CGFloat = 17
+    private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
     private var lastWindowFrame: CGRect?
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
     private var shownWidth: CGFloat { expanding ? max(sideWidth, expander.width) : sideWidth }
@@ -109,6 +118,14 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         nameDivider.color = NSColor.labelColor.withAlphaComponent(0.15)
         nameDivider.isHidden = true
         container.addSubview(nameDivider)
+        switcherDivider.color = NSColor.labelColor.withAlphaComponent(0.15)
+        switcherDivider.radius = 0.5
+        switcherDivider.isHidden = true
+        container.addSubview(switcherDivider)
+        sizeDivider.color = switcherDivider.color
+        sizeDivider.radius = 0.5
+        sizeDivider.isHidden = true
+        container.addSubview(sizeDivider)
         for b in sizeButtons {
             b.isHidden = true
             b.onClick = { [weak self] w in
@@ -190,17 +207,39 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let split = g.split.map { $0.left + "+" + $0.right } ?? ""
         let key = (g.title ?? "") + "|" + g.members.joined(separator: ",") + "|" + split
             + "|" + g.placement.rawValue
+        let switcherChanged = updateSwitcher(g)
         if key != layoutKey {
             placement = g.placement
             layoutKey = key
             rebuild(g)
             return
         }
+        if switcherChanged { layoutTabs() }
         for t in tabViews { if let bid = t.bid { t.apply(Self.state(of: bid, in: g)) } }
         if g.activeBid != activeBid || g.isSplitShowing != pairLive {
             pairLive = g.isSplitShowing
             setActive(g.activeBid, animated: true)
         }
+    }
+
+    /// Rebuilds the switcher's buttons when the groups (or their names or icons) change. Returns true then.
+    private func updateSwitcher(_ g: TabGroup) -> Bool {
+        let all = Huddle.shared.groups
+        let key = all.count < 2 ? "" : all.map { "\($0.id)|\($0.name)|\($0.symbol ?? "")" }.joined(separator: ",")
+        guard key != switcherKey else { return false }
+        switcherKey = key
+        switchButtons.forEach { $0.removeFromSuperview() }
+        switchButtons = key.isEmpty ? [] : all.map { other in
+            let b = GroupSwitchButton(group: other)
+            b.selected = other === g
+            b.toolTip = other === g ? "\(other.name) (this group)" : "Go to \(other.name)  ⌘⇧J / ⌘⇧K"
+            if other !== g { b.onClick = { [weak other] in if let other { Huddle.shared.goTo(other) } } }
+            b.menuProvider = { [weak other] in other.map { Huddle.shared.groupIconMenu($0) } ?? NSMenu() }
+            container.addSubview(b)
+            return b
+        }
+        switcherDivider.isHidden = switchButtons.isEmpty
+        return true
     }
 
     private static func state(of bid: String, in g: TabGroup) -> TabView.State {
@@ -333,7 +372,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     private func layoutTabs() {
         container.frame = background.bounds
-        if !vertical { sizeButtons.forEach { $0.isHidden = true } }
+        if !vertical { sizeButtons.forEach { $0.isHidden = true }; sizeDivider.isHidden = true }
         if vertical { layoutVertical() } else { layoutHorizontal() }
         if draggingTab == nil { placeHighlight(animated: false) }
         if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
@@ -435,7 +474,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let bs: CGFloat = 28, bGap: CGFloat = 2
         let stacked = iconOnly || expanding
         let nb = CGFloat(sizeButtons.count)
-        let footer = (stacked ? nb * bs + (nb - 1) * bGap : bs) + 8
+        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs
+        // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
+        let ns = CGFloat(switchButtons.count)
+        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs) + 2 * switcherPad
+        let footer = sizeH + 8 + switcherH
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
         let avail = y - 8 - addH - gap - footer
         if n > 0, n * (h + gap) > avail { h = max(30, floor(avail / n - gap)) }
@@ -484,6 +527,28 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
                 : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
         }
+        // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
+        // between them.
+        sizeDivider.isHidden = switchButtons.isEmpty
+        if !switchButtons.isEmpty {
+            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs)
+            let base = sizeTop + switcherPad
+            let m = CGFloat(switchButtons.count)
+            // A row that doesn't fit gets smaller buttons.
+            let sb = vertical ? bs : min(bs, floor((rowW - (m - 1) * bGap) / m))
+            let left = vertical ? rowX + (rowW - sb) / 2 : rowX + (rowW - m * sb - (m - 1) * bGap) / 2
+            for (i, b) in switchButtons.enumerated() {
+                b.frame = vertical
+                    ? NSRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
+                    : NSRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
+            }
+            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb
+            let lw = vertical ? sb - 8 : max(0, rowW - 12)
+            let lx = (rowX + (rowW - lw) / 2).rounded()
+            let mid = (switcherPad / 2).rounded(.down)
+            switcherDivider.frame = NSRect(x: lx, y: top + mid, width: lw, height: 1)
+            sizeDivider.frame = NSRect(x: lx, y: sizeTop + mid, width: lw, height: 1)
+        }
     }
 
     private func layoutHorizontal() {
@@ -491,11 +556,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let y = container.bounds.height - barHeight + 3
         let pad: CGFloat = 5, plusW = barHeight - 8
         let n = CGFloat(max(1, tabViews.count))
+        // The group switcher: square buttons after the name, then a short line, then the tabs.
+        let ns = CGFloat(switchButtons.count)
+        let switcherW = ns == 0 ? 0 : ns * h + (ns - 1) * gap + 13
         func width(nameW: CGFloat) -> CGFloat {
-            let start = pad + (nameView == nil ? 0 : nameW + 8)
+            let start = pad + (nameView == nil ? 0 : nameW + 8) + switcherW
             return min(160, (container.bounds.width - start - plusW - pad - gap * n) / n)
         }
         var nameW = min(180, nameView?.fittingWidth ?? 0)
+        if nameField != nil { nameW = max(nameW, 160) }     // room to type while renaming in place
         var w = width(nameW: nameW)
         // Too tight for names: shrink the group name first, then fall back to icon-only tabs.
         let threshold: CGFloat = 96
@@ -508,6 +577,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             nameView.frame = NSRect(x: x, y: y, width: nameW, height: h)
             x += nameW + 8
         }
+        if !switchButtons.isEmpty {
+            for b in switchButtons {
+                b.frame = NSRect(x: x, y: y, width: h, height: h)
+                x += h + gap
+            }
+            x += 4 - gap
+            switcherDivider.frame = NSRect(x: x, y: y + 8, width: 1, height: h - 16)
+            x += 9
+        }
         tabsStartX = x
         tabW = w
         for t in tabViews {
@@ -516,6 +594,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             x += w + gap
         }
         plusView?.frame = NSRect(x: x, y: y, width: plusW, height: h)
+        if let nameField, let nameView { placeNameField(nameField, over: nameView) }
     }
 
     // MARK: Dragging tabs (reorder, or drag off the bar to remove)
@@ -851,10 +930,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }
     // MARK: Renaming in place
 
-    /// A sidebar showing the group's name: edit it right there. Return saves, Esc cancels, clicking
+    /// A bar showing the group's name (the top bar, or a sidebar that isn't icons only): edit it right there. Return saves, Esc cancels, clicking
     /// anywhere else saves. Returns false when there's no name on screen to edit (use the dialog).
     func beginRename() -> Bool {
-        guard vertical, nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
+        guard nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
         let f = BarTextField(string: g.title ?? "")
         f.placeholderString = "Group name"
         f.font = .systemFont(ofSize: 12, weight: .bold)
@@ -874,7 +953,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         container.addSubview(f)
         nameField = f
         nameView.alphaValue = 0
-        placeNameField(f, over: nameView)
+        if vertical { placeNameField(f, over: nameView) } else { layoutTabs() }
         makeKey()
         makeFirstResponder(f)
         f.currentEditor()?.selectAll(nil)
@@ -916,6 +995,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         f.removeFromSuperview()
         nameBox.removeFromSuperview()
         nameView?.alphaValue = 1
+        if !vertical { layoutTabs() }                // back to the name's own width
         guard let g = group else { return }
         if save { Huddle.shared.setTitle(g, text) }
         Huddle.shared.focusGroupApp(g)

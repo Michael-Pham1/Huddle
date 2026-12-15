@@ -15,6 +15,7 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - **Make a group:** menu bar icon → *New Group…*. Tick the apps (the app you were using is pre-ticked), type a name, *Create Group*. *Add Other App…* lets you include apps that aren't open yet.
 - **Add apps:** drag any window onto a group's tab bar (it lights up: "Add Slack to this group"), click **+** on the bar, or, with an app that isn't grouped in front, menu bar icon → *Add <App> to*.
 - **Switch tabs:** click a tab, or press **⌘J** (previous) / **⌘K** (next) while a grouped app is in front.
+- **Switch groups:** with two or more groups, every bar shows a group switcher: an icon per group, the bar's own highlighted. On the top bar it sits after the group's name, before the tabs; in a sidebar it's at the bottom above the width buttons (a row when the sidebar is wide or expanded, stacked in the icons-only strip). Click an icon, or press **⌘⇧J** (previous group) / **⌘⇧K** (next group) from any app; from an app outside every group, the first press goes back to the group you used last. Each group's icon is the first letter of its name until you pick a symbol: right-click an icon (or a tab → *Group Icon*), or choose one next to the name in Edit Group.
 - **Reorder tabs:** drag a tab left or right.
 - **Tab buttons:** rest the pointer on a tab for a moment (0.75 s) to show **⏻** (quit the app), **×** (close its window) and **↗** (pop it out of the group). The delay keeps you from hitting them by accident. Each button has a tooltip, and the same actions are in the tab's right-click menu. Closing or quitting the tab you're on shows the nearest tab first.
 - **Split view:** show two tabs side by side, e.g. Calendar next to Canary Mail. Right-click a tab → *Split View with <the tab you're on>* (or, on the tab you're on, *Split View with ▸* and pick an app), or **⌥-click** a tab. The pair acts as one tab: clicking either tab shows both, and clicking the other side's window or tab only moves the focus. ⌘J/⌘K step through the two sides like any other tabs. Right-click either tab → *Swap Sides* or *Unsplit*. A group has at most one pair. ⌥-clicking another tab while a pair shows replaces the side you're not focused on.
@@ -48,6 +49,7 @@ Control. ⌘Tab or a Dock click on any app in a group switches the group to that
 - Window titles are read only for sidebar groups: live for the window on screen, every 2 s for hidden apps.
 - To save battery, Huddle mostly reacts to macOS notifications (apps activating, hiding or quitting, Space changes, the window moving or closing) and only checks in 5×/s as a safety net. The per-frame tracking only runs while a mouse button is held, and Auto-Hide adds a 20×/s pointer check only while it's on. Badges are read from the grouped apps' Dock icons only.
 - ⌘J/⌘K are only captured while a grouped app is frontmost. In Slack and Discord this overrides their own ⌘K.
+- ⌘⇧J/⌘⇧K are captured in every app while there are two or more groups (e.g. Chrome's ⌘⇧J Downloads won't reach Chrome).
 - Quitting Huddle unhides every grouped app so nothing stays hidden.
 
 ## Limits
