@@ -8,8 +8,9 @@ swiftc=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctool
 sdk=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk
 [[ -d $sdk ]] || sdk=$(xcrun --sdk macosx --show-sdk-path)
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$src/Info.plist" "$app/Contents/Info.plist"
+cp "$src/assets/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 "$swiftc" -swift-version 5 -parse-as-library -O -sdk "$sdk" -module-cache-path "$tmp/mc" \
   -target arm64-apple-macos14.0 -framework Carbon "$src"/Sources/*.swift -o "$app/Contents/MacOS/Huddle"
 # Identify the app by bundle ID (not by file hash) so Accessibility permission survives rebuilds.
