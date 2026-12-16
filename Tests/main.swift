@@ -160,7 +160,8 @@ do {
     check(!l.overlay, "docked sidebar isn't an overlay")
     same(l.panel.minX, win.minX - 52, "a docked left sidebar starts its width left of the window")
     same(l.panel.width, 52 + windowCorner, "plus the corner fill")
-    same(l.panel.height, win.height, "as tall as the window")
+    same(l.panel.height, win.height + 2 * windowOutline, "as tall as the window with its outline")
+    same(l.panel.minY, win.minY - windowOutline, "its top lines up with the window's outline")
     same(l.glassShown.minX, 0, "left: the glass starts at the panel's outer edge")
 
     let r = bar(.right, width: 160)

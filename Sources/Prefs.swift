@@ -93,6 +93,9 @@ let tabRadius: CGFloat = 8
 /// reaches this far over the window and fills just the sliver outside the window's rounded corner, next to
 /// the tabs (see TabBar.updateCornerMask).
 let windowCorner: CGFloat = 16
+/// macOS draws a window's dark outline just outside its frame (1 pt above it, measured). A docked sidebar
+/// reaches this far past the window's top and bottom, so its top lines up with the outline, not 1 pt below.
+let windowOutline: CGFloat = 1
 
 /// Sidebar widths. Below `sidebarMinNamed` a resize snaps to the icons-only strip.
 let sidebarIconsOnly: CGFloat = 52

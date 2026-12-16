@@ -205,7 +205,9 @@ struct BarFrame: Equatable {
             // fill its rounded corners (not while expanded: it covers that anyway).
             let outer = placement == .left ? window.minX - sideWidth : window.maxX + sideWidth
             let pw = expanding ? sw : sw + windowCorner
-            let panel = CGRect(x: placement == .left ? outer : outer - pw, y: window.minY, width: pw, height: window.height)
+            // As tall as the window with its outline, which macOS draws just outside the frame.
+            let panel = CGRect(x: placement == .left ? outer : outer - pw, y: window.minY - windowOutline, width: pw,
+                               height: window.height + 2 * windowOutline)
             let shown = expanding ? NSRect(origin: .zero, size: panel.size) : dockedGlass(placement, width: sw, height: panel.height)
             return BarFrame(panel: panel, overlay: false, radius: 12, glassShown: shown, glassHidden: shown)
         }
