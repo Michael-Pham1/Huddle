@@ -41,6 +41,7 @@ final class HoverExpander: NSObject {
     var onWidth: () -> Void = {}
     /// The tab buttons show at once while fully open (and go first as it closes).
     var onPinButtons: (Bool) -> Void = { _ in }
+    var onOpen: () -> Void = {}
 
     private weak var view: NSView?
     private var wait: DispatchWorkItem?
@@ -99,6 +100,7 @@ final class HoverExpander: NSObject {
         width = baseWidth()
         outsideSince = nil
         phase = .opening
+        onOpen()
         onWidth()
         move(to: sidebarExpanded, phase: .opening)
     }

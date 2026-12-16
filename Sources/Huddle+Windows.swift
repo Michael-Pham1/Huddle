@@ -181,31 +181,38 @@ extension Huddle {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let front = frontApp?.bundleIdentifier
         if mouseDown {
+            // Every window frame this frame needs, from one window-server call: the front group's on-screen
+            // windows (until its drag is known), and the front app's window (until it's known to be moving).
+            let tracked = groups.filter { g in front.map(g.shownMembers.contains) == true && !g.dragging && !g.resizingSidebar }
+            var wanted = tracked.flatMap(\.shownWIDs)
+            let probing = front != nil && front != me && mouseWasDown && dragProbed == front && !movingWindow
+            if probing, let d = dragApp { wanted.append(d.wid) }
+            let frames = Screens.liveBounds(wanted)
             // 1. A separate window can't stay perfectly glued to another app's window mid-drag,
             //    so a group's bar disappears while its window is moved/resized.
             for g in groups where front.map(g.shownMembers.contains) == true {
+                // Resizing the sidebar follows the pointer alone (below), and a drag already noticed has
+                // nothing more to learn until mouse-up: neither needs the windows' frames again.
+                if g.resizingSidebar, let s0 = g.dragStart?.first {
+                    followSidebarEdge(g, from: s0)
+                    continue
+                }
+                if g.dragging { continue }
                 // Each window on its own: dragging the edge between a split's two windows changes one of
                 // them but not the area they cover together.
-                let live = g.shownWIDs.compactMap(Screens.liveBounds)
+                let live = g.shownWIDs.compactMap { frames[$0] }
                 guard live.count == g.shownWIDs.count, !live.isEmpty else { continue }
                 if g.dragStart == nil { g.dragStart = live; g.dragMouseX = NSEvent.mouseLocation.x; continue }
                 // Dragging the window's edge next to a docked sidebar resizes the sidebar: it stays on
                 // screen and its rows follow the edge. (The panel doesn't move, so nothing has to stay
                 // glued to the window.)
-                if !g.dragging, g.docked, live.count == 1, let s0 = g.dragStart?.first, let l = live.first,
+                if g.docked, live.count == 1, let s0 = g.dragStart?.first, let l = live.first,
                    Geometry.isSidebarEdgeDrag(g.placement, from: s0, to: l) {
                     g.resizingSidebar = true
-                    // Follow the pointer, not the window's reported frame: that only updates as fast as the
-                    // app redraws while it's resized (fast for Messages, slow for Discord or Slack). The
-                    // edge sits where it was grabbed, relative to the pointer. If the app lags behind or
-                    // stops at its minimum width, the rows only reach under the window, onto glass.
-                    let left = g.placement == .left
-                    let edge = (left ? s0.minX : s0.maxX) + NSEvent.mouseLocation.x - g.dragMouseX
-                    let outer = left ? s0.minX - g.sidebarWidth : s0.maxX + g.sidebarWidth
-                    g.bar.setLiveWidth(min(sidebarMax, max(0, left ? edge - outer : outer - edge)))
+                    followSidebarEdge(g, from: s0)
                     continue
                 }
-                if !g.dragging, let start = g.dragStart, live != start {
+                if let start = g.dragStart, live != start {
                     g.dragging = true
                     g.bar.setDragHidden(true, animated: false)
                 }
@@ -221,7 +228,7 @@ extension Huddle {
                     dragApp = nil
                 }
                 movingWindow = false
-            } else if let d = dragApp, !movingWindow, let live = Screens.liveBounds(d.wid),
+            } else if let d = dragApp, !movingWindow, let live = frames[d.wid],
                       live.origin != d.start.origin, live.size == d.start.size {
                 movingWindow = true          // the window itself is moving (not being resized)
             }
@@ -268,6 +275,17 @@ extension Huddle {
             }
             after(Timing.resyncHiddenAfterDrag) { self.syncHiddenFrames() }
         }
+    }
+
+    /// The window's edge next to a docked sidebar is being dragged: the sidebar's width follows the pointer,
+    /// not the window's reported frame. That only updates as fast as the app redraws while it's resized (fast
+    /// for Messages, slow for Discord or Slack). The edge sits where it was grabbed, relative to the pointer.
+    /// If the app lags behind or stops at its minimum width, the rows only reach under the window, onto glass.
+    func followSidebarEdge(_ g: TabGroup, from s0: CGRect) {
+        let left = g.placement == .left
+        let edge = (left ? s0.minX : s0.maxX) + NSEvent.mouseLocation.x - g.dragMouseX
+        let outer = left ? s0.minX - g.sidebarWidth : s0.maxX + g.sidebarWidth
+        g.bar.setLiveWidth(min(sidebarMax, max(0, left ? edge - outer : outer - edge)))
     }
 
     /// A docked sidebar stays where it is while the mouse is down on its group (the window's edge may be

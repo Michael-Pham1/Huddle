@@ -25,6 +25,8 @@ final class Huddle: NSObject, NSMenuDelegate {
     var groupHotKeys: [EventHotKeyRef?] = []
     /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
     var lastGroup: UUID?
+    /// What the last occlusion check saw (see updateOcclusion), to skip checks when nothing changed.
+    var occlusionSeen: (ids: [CGWindowID], bars: [CGRect], mouseDown: Bool, tick: Int)?
 
     func start() {
         statusItem.button?.image = NSImage(systemSymbolName: "rectangle.stack", accessibilityDescription: "Huddle")
@@ -118,7 +120,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             trusted = AXIsProcessTrusted()
             if trusted && !was { restoreGroups() }
         }
-        updateHotKeys()
+        if tick % 5 == 0 { updateHotKeys() }     // also on every app activation (appActivated)
         updateFastTimer()          // on while any bar auto-hides (also a split showing in a sidebar group)
         guard trusted, !groups.isEmpty else { return }
         var all = tick % 5 == 0                                     // every group once a second
@@ -136,21 +138,33 @@ final class Huddle: NSObject, NSMenuDelegate {
         if tick % 5 == 0 { syncHiddenFrames() }
         // Sidebar rows show each tab's window title. The one on screen tells us when it changes; hidden
         // apps' titles change too (the Spotify web app's follows the track), so those are re-read.
-        if tick % 10 == 0 { for g in groups where g.placement.isSide { updateTitles(g, g.members) } }
+        // Only every 10 s while no titles are on screen (icons-only strip: they're just in the tooltips); the
+        // strip reads them all again as it expands.
+        for g in groups where g.placement.isSide && tick % (g.bar.showsTitles ? 10 : 50) == 0 { updateTitles(g, g.members) }
         if tick % 20 == 0 { save() }
     }
 
     @objc func refreshAll() {
         guard trusted else { return }
         for g in groups { refresh(g) }
-        updateOcclusion()
+        updateOcclusion(force: true)
     }
 
     /// The tabs sit above every app window now, so a group whose window is behind another window (e.g.
     /// another group's, at the same spot) would show its tabs over that window. A group's tabs hide while
     /// the window edge next to them is covered by any window that isn't the group's own.
-    func updateOcclusion() {
-        let stack = Screens.windowStack()
+    ///
+    /// Reading every window's frame is the costly part, so it's skipped when the window order, the bars and
+    /// the mouse are all as they were, except once a second (windows moved by the keyboard or by their app).
+    /// App activations, Space changes and tab switches come through refreshAll, which always checks.
+    func updateOcclusion(force: Bool = false) {
+        let ids = Screens.onScreenIDs()
+        let bars = groups.map { $0.bar.isVisible ? $0.bar.frame : .zero }
+        let mouseDown = NSEvent.pressedMouseButtons != 0
+        if !force, let seen = occlusionSeen, !mouseDown, !seen.mouseDown, seen.ids == ids, seen.bars == bars,
+           tick - seen.tick < 5 { return }
+        occlusionSeen = (ids, bars, mouseDown, tick)
+        let (stack, have) = Screens.windowStack()
         var onScreen: [(bar: TabBar, depth: Int)] = []
         for g in groups {
             let own = Set(g.shownWIDs)
@@ -170,7 +184,6 @@ final class Huddle: NSObject, NSMenuDelegate {
         // The bars all float at the same level, so among themselves they'd stack in whatever order they were
         // last brought forward. Stack them like their windows: the group whose window is in front, in front.
         let want = onScreen.sorted { $0.depth < $1.depth }.map(\.bar)
-        let have = Screens.ownWindowOrder()
         let actual = want.sorted { (have.firstIndex(of: CGWindowID($0.windowNumber)) ?? .max) < (have.firstIndex(of: CGWindowID($1.windowNumber)) ?? .max) }
         guard want.count > 1, actual != want else { return }
         for k in 1..<want.count { want[k].order(.below, relativeTo: want[k - 1].windowNumber) }
@@ -181,11 +194,17 @@ final class Huddle: NSObject, NSMenuDelegate {
         after(Timing.spaceSettle) { self.refreshAll() }
     }
 
-    func window(_ g: TabGroup, _ bid: String, pid: pid_t) -> AXUIElement? {
-        if let w = g.windows[bid], AX.isUsable(w), AX.frame(w) != nil { return w }
+    func window(_ g: TabGroup, _ bid: String, pid: pid_t) -> AXUIElement? { windowFrame(g, bid, pid: pid)?.window }
+
+    /// The tab's window and its frame. Every Accessibility call is a round trip to the app, so the window
+    /// last found is reused: its frame read failing means it's gone. Whether it's still a usable window (not
+    /// minimized, still a standard window) costs three more calls, so that's checked once a second; closing
+    /// and minimizing the window on screen are caught at once by its WindowWatch.
+    func windowFrame(_ g: TabGroup, _ bid: String, pid: pid_t) -> (window: AXUIElement, frame: CGRect)? {
+        if let w = g.windows[bid], tick % 5 == 0 ? AX.isUsable(w) : true, let f = AX.frame(w) { return (w, f) }
         let w = AX.mainWindow(pid: pid)
         g.windows[bid] = w
-        return w
+        return w.flatMap { w in AX.frame(w).map { (w, $0) } }
     }
 
     // MARK: Refresh
@@ -206,13 +225,14 @@ final class Huddle: NSObject, NSMenuDelegate {
             switchTo(g, g.active, activate: false)
             return
         }
-        guard let w = window(g, bid, pid: app.processIdentifier), var f = AX.frame(w),
+        guard let (w, f0) = windowFrame(g, bid, pid: app.processIdentifier),
               let wid = AX.windowID(w), !AX.bool(w, "AXFullScreen"), let space = Spaces.of(Int(wid))
         else {
             g.bar.hide()
             handleMissingWindow(g, app)
             return
         }
+        var f = f0
         g.windowlessSince = nil
         if g.windowless.remove(bid) != nil { g.bar.update(g) }
         g.activeWID = wid
@@ -235,7 +255,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         var watched = [bid: (w, app.processIdentifier)]
         var onScreen = [bid: f]
         if pair, let p = g.partner(of: bid), let pa = Apps.running(p), !pa.isHidden,
-           let pw = window(g, p, pid: pa.processIdentifier), let pf = AX.frame(pw), let pwid = AX.windowID(pw) {
+           let (pw, pf) = windowFrame(g, p, pid: pa.processIdentifier), let pwid = AX.windowID(pw) {
             // The other side went full screen (onto its own Space): no bar until it's back in its slot.
             if AX.bool(pw, "AXFullScreen") { g.bar.hide(); return }
             area = f.union(pf)
@@ -269,7 +289,11 @@ final class Huddle: NSObject, NSMenuDelegate {
         bar.position(for: g.holdDock ? (g.frame ?? area) : (live ?? area), g)
         // Ordered in invisibly, moved to the window's Space, then shown: so it never appears on the wrong one.
         let justShown = bar.orderInInvisibly()
-        if Spaces.of(bar.windowNumber) != space { Spaces.move(bar.windowNumber, to: space) }
+        // The bar's Space only changes when Huddle moves it, so it's only asked once a second.
+        if bar.space != space || tick % 5 == 0 {
+            if Spaces.of(bar.windowNumber) != space { Spaces.move(bar.windowNumber, to: space) }
+            bar.space = space
+        }
         if justShown {
             bar.setRevealed(reveal, animated: false)
             bar.settleAlpha()

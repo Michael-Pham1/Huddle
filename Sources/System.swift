@@ -18,6 +18,10 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
 @_silgen_name("CGSMainConnectionID") func CGSMainConnectionID() -> Int32
 @_silgen_name("CGSGetActiveSpace") func CGSGetActiveSpace(_ cid: Int32) -> UInt64
 @_silgen_name("CGSCopySpacesForWindows") func CGSCopySpacesForWindows(_ cid: Int32, _ mask: Int32, _ wids: CFArray) -> CFArray?
+/// The on-screen window IDs, front to back, without each window's details: about 7× cheaper than
+/// CGWindowListCopyWindowInfo (marked unavailable in Swift, so bound by name). The array holds the IDs
+/// themselves, not CFNumbers.
+@_silgen_name("CGWindowListCreate") func _CGWindowListCreate(_ option: UInt32, _ relativeTo: UInt32) -> Unmanaged<CFArray>?
 @_silgen_name("CGSMoveWindowsToManagedSpace") func CGSMoveWindowsToManagedSpace(_ cid: Int32, _ wids: CFArray, _ space: UInt64)
 
 
@@ -173,33 +177,70 @@ enum Screens {
               let r = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
         return r
     }
-    /// Normal-level windows on screen, front to back, with their frames (window server, AX coordinates).
-    /// Huddle's own windows on screen (any level), front to back.
-    static func ownWindowOrder() -> [CGWindowID] {
-        let me = ProcessInfo.processInfo.processIdentifier
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return list.compactMap { w in
-            guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == me else { return nil }
-            return (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+    /// Several windows' live frames from one window-server call (for following drags every frame).
+    static func liveBounds(_ wids: [CGWindowID]) -> [CGWindowID: CGRect] {
+        guard !wids.isEmpty else { return [:] }
+        // A CFArray of the IDs themselves (no callbacks), as the window server wants.
+        let raw: [UnsafeRawPointer?] = wids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard let ids = raw.withUnsafeBufferPointer({ CFArrayCreate(nil, UnsafeMutablePointer(mutating: $0.baseAddress), $0.count, nil) }),
+              let list = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] else { return [:] }
+        var out: [CGWindowID: CGRect] = [:]
+        for w in list {
+            guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value, let d = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: d) else { continue }
+            out[id] = r
         }
+        return out
     }
-    static func windowStack() -> [(id: CGWindowID, pid: pid_t, frame: CGRect)] {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
-        return list.compactMap { w in
-            guard (w[kCGWindowLayer as String] as? Int) == 0, let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-                  let d = w[kCGWindowBounds as String] as? NSDictionary, let r = CGRect(dictionaryRepresentation: d) else { return nil }
-            return (id, pid, r)
+    /// The on-screen window IDs, front to back (cheap; see _CGWindowListCreate).
+    static func onScreenIDs() -> [CGWindowID] {
+        let opts = CGWindowListOption([.optionOnScreenOnly, .excludeDesktopElements]).rawValue
+        guard let a = _CGWindowListCreate(opts, 0)?.takeRetainedValue() else { return [] }
+        return (0..<CFArrayGetCount(a)).map { CGWindowID(UInt(bitPattern: CFArrayGetValueAtIndex(a, $0))) }
+    }
+    /// From one window-server call: the normal-level windows on screen, front to back, with their frames
+    /// (AX coordinates), and Huddle's own windows on screen (any level), front to back.
+    static func windowStack() -> (stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)], own: [CGWindowID]) {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return ([], []) }
+        let me = ProcessInfo.processInfo.processIdentifier
+        var stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)] = [], own: [CGWindowID] = []
+        for w in list {
+            guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
+            if pid == me { own.append(id); continue }
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let d = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: d) else { continue }
+            stack.append((id, pid, r))
         }
+        return (stack, own)
     }
 }
 
 // MARK: - App info
 
 enum Apps {
+    /// Running apps by bundle ID. Looking an app up used to walk every running app each time (about half of
+    /// Huddle's CPU time, since every tab's state asks several times a second), so the map is kept and only
+    /// rebuilt after the list of running apps changes (KVO on NSWorkspace, which includes an app quitting).
+    private static var byBid: [String: NSRunningApplication] = [:]
+    private static var stale = true
+    private static let watcher = NSWorkspace.shared.observe(\.runningApplications) { _, _ in
+        if Thread.isMainThread { stale = true } else { DispatchQueue.main.async { stale = true } }
+    }
     static func running(_ bid: String?) -> NSRunningApplication? {
         guard let bid else { return nil }
-        return NSRunningApplication.runningApplications(withBundleIdentifier: bid).first { !$0.isTerminated }
+        _ = watcher
+        // No isTerminated check here: it asks LaunchServices every time. A quit app leaves the list, which
+        // marks the map stale.
+        if stale {
+            var m: [String: NSRunningApplication] = [:]
+            for a in NSWorkspace.shared.runningApplications where !a.isTerminated {
+                if let b = a.bundleIdentifier, m[b] == nil { m[b] = a }
+            }
+            byBid = m
+            stale = false
+        }
+        return byBid[bid]
     }
     static func url(_ bid: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }
     private static var fileNames: [String: String] = [:]

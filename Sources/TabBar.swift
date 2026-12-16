@@ -64,6 +64,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private let switcherPad: CGFloat = 17
     private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
     private var lastWindowFrame: CGRect?
+    /// The Space Huddle last put the panel on (nil once it's ordered out).
+    var space: UInt64?
+    /// Window titles are on screen: a sidebar wide enough for them, or expanded on hover.
+    var showsTitles: Bool { vertical && (sideWidth >= sidebarMinTitles || expanding) }
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
     private var shownWidth: CGFloat { expanding ? max(sideWidth, expander.width) : sideWidth }
 
@@ -788,6 +792,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             self.position(for: f, g)
         }
         x.onPinButtons = { [weak self] on in self?.tabViews.forEach { $0.buttonsPinned = on } }
+        // Titles are only read every 10 s while the strip shows none; get them fresh as it expands.
+        x.onOpen = { [weak self] in if let g = self?.group { Huddle.shared.updateTitles(g, g.members) } }
         return x
     }
 
@@ -1005,6 +1011,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         endRename(save: true)
         expander.collapse()
         if isVisible { orderOut(nil) }
+        space = nil
     }
     func invalidate() { layoutKey = "" }
 }
