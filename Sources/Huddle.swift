@@ -218,7 +218,14 @@ final class Huddle: NSObject, NSMenuDelegate {
             g.active = visible
         }
         g.bar.update(g)
-        guard let bid = g.activeBid, let app = Apps.running(bid), !app.isHidden else { g.bar.hide(); return }
+        // Switching to this tab, and its app isn't up yet: macOS can take a moment to activate it after a
+        // ⌘J/⌘K (unlike a click, a hotkey doesn't let Huddle activate another app at once). The tabs stay
+        // where they are meanwhile; hiding them showed whatever was behind (another group's tabs).
+        let arriving = !settled && switchTarget != nil && switchTarget == g.activeBid
+        guard let bid = g.activeBid, let app = Apps.running(bid), !app.isHidden else {
+            if !arriving { g.bar.hide() }
+            return
+        }
         // A side of the split closed or reopened some other way (e.g. from the Dock): lay the windows out
         // again, as a pair or with the side you're on at full size.
         if settled, g.split?.contains(bid) == true, g.available(bid), g.pairShown != g.isSplitShowing, NSEvent.pressedMouseButtons == 0 {
@@ -228,7 +235,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         guard let (w, f0) = windowFrame(g, bid, pid: app.processIdentifier),
               let wid = AX.windowID(w), !AX.bool(w, "AXFullScreen"), let space = Spaces.of(Int(wid))
         else {
-            g.bar.hide()
+            if !arriving { g.bar.hide() }
             handleMissingWindow(g, app)
             return
         }
