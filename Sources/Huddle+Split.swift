@@ -8,18 +8,24 @@ import UniformTypeIdentifiers
 extension Huddle {
     // MARK: Split view
 
-    /// Why two apps can't sit side by side in the group's frame (their minimum widths add up to more
+    /// Why two tabs can't sit side by side in the group's frame (their minimum widths add up to more
     /// than it), or nil if they fit.
-    func splitProblem(_ g: TabGroup, _ a: String, _ b: String) -> String? {
-        guard let width = g.pairArea?.width, MinWidths.of(a) + MinWidths.of(b) > width else { return nil }
-        return "\(Apps.name(a)) and \(Apps.name(b)) don't fit side by side"
+    func splitProblem(_ g: TabGroup, _ a: Tab, _ b: Tab) -> String? {
+        guard let width = g.pairArea?.width,
+              Geometry.splitMinimum(MinWidths.of(a.bid)) + Geometry.splitMinimum(MinWidths.of(b.bid)) > width else { return nil }
+        return "\(splitLabel(a, in: g)) and \(splitLabel(b, in: g)) don't fit side by side"
+    }
+
+    private func splitLabel(_ tab: Tab, in g: TabGroup) -> String {
+        if let i = g.tabs.firstIndex(of: tab), g.appPositions[i].count > 1, let title = tab.shownTitle { return title }
+        return Apps.name(tab.bid)
     }
 
     /// Widens the group's frame, within its screen, so both sides of the split fit at their minimum
     /// widths. `keepRight` keeps the right edge where it is (the left edge was dragged), else the left.
     func widenForPair(_ g: TabGroup, keepRight: Bool) {
         guard let s = g.split, var f = g.pairArea, let v = Screens.visibleAX(for: f) else { return }
-        let need = Geometry.splitMinimum(MinWidths.of(s.left)) + Geometry.splitMinimum(MinWidths.of(s.right))
+        let need = Geometry.splitMinimum(MinWidths.of(s.left.bid)) + Geometry.splitMinimum(MinWidths.of(s.right.bid))
         guard f.width < need, need <= v.width else { return }
         if keepRight { f.origin.x = f.maxX - need }
         f.size.width = need
@@ -31,17 +37,17 @@ extension Huddle {
     /// Keeps the divider where neither side is narrower than its app allows.
     func clampedRatio(_ g: TabGroup, _ s: Split) -> CGFloat {
         guard let w = g.pairArea?.width else { return s.ratio }
-        return Geometry.clampedRatio(s.ratio, width: w, minLeft: MinWidths.of(s.left), minRight: MinWidths.of(s.right))
+        return Geometry.clampedRatio(s.ratio, width: w, minLeft: MinWidths.of(s.left.bid), minRight: MinWidths.of(s.right.bid))
     }
 
-    /// Puts a member's window in its slot. For a side of the split, reads back the width the app
+    /// Puts a tab's window in its slot. For a side of the split, reads back the width the app
     /// accepted: if it's wider, that's the app's minimum width, which is saved. Returns false then.
     @discardableResult
-    func setSlot(_ g: TabGroup, _ bid: String, _ w: AXUIElement) -> Bool {
-        guard let s = g.slot(bid) else { return true }
+    func setSlot(_ g: TabGroup, _ t: Tab, _ w: AXUIElement) -> Bool {
+        guard let s = g.slot(t) else { return true }
         if AX.frame(w) != s { AX.setFrame(w, s) }
-        guard g.split?.contains(bid) == true, let got = AX.frame(w), got.width > s.width + 1 else { return true }
-        MinWidths.set(bid, got.width)
+        guard g.split?.contains(t) == true, let got = AX.frame(w), got.width > s.width + 1 else { return true }
+        MinWidths.set(t.bid, got.width)
         return false
     }
 
@@ -54,7 +60,8 @@ extension Huddle {
             NSLog("Huddle: \(why); ending the split")
             g.split = nil
         } else {
-            g.split?.ratio = clampedRatio(g, s)
+            let r = clampedRatio(g, s)
+            g.split?.ratio = r   // not in one statement: see reconcile
         }
         g.syncedFrame = nil
         save()
@@ -62,36 +69,36 @@ extension Huddle {
 
     /// Shows `other` next to `keep`. If `keep` is already a side of the split, `other` replaces its
     /// partner on the same side; otherwise `other` goes on the right. Any earlier split ends.
-    func startSplit(_ g: TabGroup, keep: String, with other: String) {
-        guard keep != other, g.members.contains(keep), g.members.contains(other) else { return }
+    func startSplit(_ g: TabGroup, keep: Tab, with other: Tab) {
+        guard keep != other, g.tabs.contains(keep), g.tabs.contains(other) else { return }
         if let why = splitProblem(g, keep, other) { NSSound.beep(); NSLog("Huddle: \(why)"); return }
         let old = g.split
-        let focused = g.activeBid
-        g.members.removeAll { $0 == other }
-        let k = g.members.firstIndex(of: keep)!
+        let focused = g.activeTab
+        let wasShowing = g.isSplitShowing
+        g.tabs.removeAll { $0 == other }
+        let k = g.tabs.firstIndex(of: keep)!
         var s: Split
         if let old, old.right == keep {
-            g.members.insert(other, at: k)
+            g.tabs.insert(other, at: k)
             s = Split(left: other, right: keep, ratio: old.ratio)
         } else {
-            g.members.insert(other, at: k + 1)
+            g.tabs.insert(other, at: k + 1)
             s = Split(left: keep, right: other, ratio: old?.left == keep ? old!.ratio : 0.5)
         }
         s.ratio = clampedRatio(g, s)
-        let wasShowing = g.isSplitShowing
         g.split = s
-        if let focused, let i = g.members.firstIndex(of: focused) { g.active = i }
+        if let focused, let i = g.tabs.firstIndex(of: focused) { g.active = i }
         splitChanged(g, reshow: wasShowing || g.isSplitShowing)
     }
 
     func swapSides(_ g: TabGroup) {
-        guard let s = g.split, let li = g.members.firstIndex(of: s.left), let ri = g.members.firstIndex(of: s.right) else { return }
-        let focused = g.activeBid
-        g.members.swapAt(li, ri)
+        guard let s = g.split, let li = g.tabs.firstIndex(of: s.left), let ri = g.tabs.firstIndex(of: s.right) else { return }
+        let focused = g.activeTab
+        g.tabs.swapAt(li, ri)
         var n = Split(left: s.right, right: s.left, ratio: 1 - s.ratio)   // each app keeps its width
         n.ratio = clampedRatio(g, n)
         g.split = n
-        if let focused, let i = g.members.firstIndex(of: focused) { g.active = i }
+        if let focused, let i = g.tabs.firstIndex(of: focused) { g.active = i }
         splitChanged(g, reshow: g.isSplitShowing)
     }
 
@@ -111,39 +118,40 @@ extension Huddle {
 
     /// ⌥-click on a tab: show it next to the tab you're on. With a split showing, it replaces the side
     /// you're not focused on.
-    func optionClick(_ bid: String, in g: TabGroup) {
-        guard let front = g.activeBid, bid != front, let i = g.members.firstIndex(of: bid) else { return }
-        if g.split?.contains(bid) == true { switchTo(g, i, activate: true); return }
-        startSplit(g, keep: front, with: bid)
+    func optionClick(_ tab: Tab, in g: TabGroup) {
+        guard let front = g.activeTab, tab != front, let i = g.tabs.firstIndex(of: tab) else { return }
+        if g.split?.contains(tab) == true { switchTo(g, i, activate: true); return }
+        startSplit(g, keep: front, with: tab)
     }
 
     /// The split items for a tab's menu (also used by the menu bar's group menu).
-    func addSplitItems(_ m: NSMenu, _ g: TabGroup, for bid: String) {
-        if let s = g.split, s.contains(bid) {
+    func addSplitItems(_ m: NSMenu, _ g: TabGroup, for tab: Tab) {
+        if let s = g.split, s.contains(tab) {
             m.addItem(ActionItem("Swap Sides") { [weak g] in if let g { Huddle.shared.swapSides(g) } })
-            m.addItem(ActionItem("Unsplit \(Apps.name(s.left)) and \(Apps.name(s.right))") { [weak g] in
+            m.addItem(ActionItem("Unsplit \(splitLabel(s.left, in: g)) and \(splitLabel(s.right, in: g))") { [weak g] in
                 if let g { Huddle.shared.unsplit(g) }
             })
-        } else if let keep = g.activeBid, keep != bid {
+        } else if let keep = g.activeTab, keep != tab {
             // Another tab: put it beside the one you're on.
-            let title = "Split View with \(Apps.name(keep))"
-            if let why = splitProblem(g, keep, bid) {
+            let title = "Split View with \(splitLabel(keep, in: g))"
+            if let why = splitProblem(g, keep, tab) {
                 m.addItem(disabledItem(title))
                 m.addItem(disabledItem(why))
             } else {
-                m.addItem(ActionItem(title) { [weak g] in if let g { Huddle.shared.startSplit(g, keep: keep, with: bid) } })
+                m.addItem(ActionItem(title) { [weak g] in if let g { Huddle.shared.startSplit(g, keep: keep, with: tab) } })
             }
-        } else if g.members.count > 1 {
+        } else if g.tabs.count > 1 {
             // The tab you're on: pick what goes beside it.
             let sub = NSMenu()
-            for other in g.members where other != bid {
+            for other in g.tabs where other != tab {
+                let title = splitLabel(other, in: g)
                 let item: NSMenuItem
-                if splitProblem(g, bid, other) != nil {
-                    item = disabledItem("\(Apps.name(other)) — doesn't fit beside \(Apps.name(bid))")
-                    item.image = Apps.icon(other)
+                if splitProblem(g, tab, other) != nil {
+                    item = disabledItem("\(title) — doesn't fit")
+                    item.image = Apps.icon(other.bid)
                 } else {
-                    item = ActionItem(Apps.name(other), image: Apps.icon(other)) { [weak g] in
-                        if let g { Huddle.shared.startSplit(g, keep: bid, with: other) }
+                    item = ActionItem(title, image: Apps.icon(other.bid)) { [weak g] in
+                        if let g { Huddle.shared.startSplit(g, keep: tab, with: other) }
                     }
                 }
                 sub.addItem(item)
@@ -152,33 +160,18 @@ extension Huddle {
         }
     }
 
-    func detach(_ bid: String) {
-        if let g = group(containing: bid) { remove(bid, from: g) }
-    }
-
-    func remove(_ bid: String, from g: TabGroup) {
-        guard let i = g.members.firstIndex(of: bid) else { return }
-        let wasActive = i == g.active
-        let wasShownSide = !wasActive && g.isSplitShowing && g.shownMembers.contains(bid)
-        if g.split?.contains(bid) == true { g.split = nil; g.syncedFrame = nil }
-        g.members.remove(at: i)
-        g.windows[bid] = nil
-        g.windowless.remove(bid)
-        if let a = Apps.running(bid), a.isHidden { a.unhide() }
-        if g.members.count < 2 { dissolve(g); return }
-        if i < g.active { g.active -= 1 }
-        g.active = min(g.active, g.members.count - 1)
-        if wasActive || wasShownSide { switchTo(g, g.active, activate: true) }
-        refreshAll()
-        save()
-    }
-
     func dissolve(_ g: TabGroup) {
-        for bid in g.members { if let a = Apps.running(bid), a.isHidden { a.unhide() } }
+        let released = g.tabs.map { ($0, recordRelease($0)) }
         g.bar.hide()
-        g.stopObserving()
+        for tab in g.tabs {
+            appWatches[tab.bid]?.forget(tab)
+            if let wid = tab.wid { parked.remove(wid) }
+        }
         groups.removeAll { $0 === g }
+        for (tab, wasParked) in released { revealReleased(tab, wasParked: wasParked) }
+        stopWatchingUnusedApps()
         for x in groups { x.bar.update(x) }      // drop it from the other bars' switchers
+        saveFreedWindows()
         save()
     }
 
@@ -196,7 +189,7 @@ extension Huddle {
 
     /// Hands the keyboard back to the group's app (after renaming).
     func focusGroupApp(_ g: TabGroup) {
-        guard let app = Apps.running(g.activeBid) else { return }
+        guard let app = Apps.running(g.activeTab?.bid) else { return }
         app.activate()
         AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
                                      kAXFrontmostAttribute as CFString, kCFBooleanTrue)
@@ -207,7 +200,7 @@ extension Huddle {
         if g.bar.beginRename() { return }
         let alert = NSAlert()
         alert.messageText = "Rename group"
-        alert.informativeText = g.members.map(Apps.name).joined(separator: ", ")
+        alert.informativeText = g.bids.map(Apps.name).joined(separator: ", ")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
         field.stringValue = g.title ?? ""
         field.placeholderString = "e.g. Messaging"
@@ -223,7 +216,7 @@ extension Huddle {
             save()
         }
         // Hand focus back to the group's app.
-        if let app = Apps.running(g.activeBid) {
+        if let app = Apps.running(g.activeTab?.bid) {
             app.activate()
             AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
                                          kAXFrontmostAttribute as CFString, kCFBooleanTrue)

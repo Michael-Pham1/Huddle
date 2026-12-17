@@ -9,52 +9,71 @@ extension Huddle {
     // MARK: Menus
 
     func addMenu(_ g: TabGroup) -> NSMenu {
-        let m = NSMenu()
-        let apps = Apps.candidates(excluding: Set(g.members))
-        if apps.isEmpty { m.addItem(disabledItem("No other apps are open")) }
-        func item(_ a: NSRunningApplication, _ b: String) -> NSMenuItem {
-            ActionItem(a.localizedName ?? b, image: a.icon.map(Apps.small)) { [weak g] in
-                if let g { Huddle.shared.add(b, to: g) }
+        let menu = NSMenu(title: "Add Window")
+        populateAddMenu(menu, for: g)
+        return menu
+    }
+
+    fileprivate func populateAddMenu(_ menu: NSMenu, for g: TabGroup) {
+        menu.removeAllItems()
+        var moves: [UUID: [NSMenuItem]] = [:]
+        for section in WindowChoice.sections() {
+            var ungrouped: [NSMenuItem] = []
+            for choice in section.windows {
+                let owner = tab(for: choice.wid)?.group
+                guard owner !== g else { continue }
+                let item = ActionItem(choice.title, image: section.icon) { [weak g] in
+                    if let g { Huddle.shared.add(choice, to: g) }
+                }
+                if let owner {
+                    moves[owner.id, default: []].append(item)
+                } else {
+                    ungrouped.append(item)
+                }
+            }
+            if !ungrouped.isEmpty {
+                menu.addItem(.sectionHeader(title: section.name))
+                ungrouped.forEach(menu.addItem)
             }
         }
-        // Apps in no group first, then the ones in other groups, under a heading per group (adding one
-        // moves it here).
-        for a in apps { if let b = a.bundleIdentifier, group(containing: b) == nil { m.addItem(item(a, b)) } }
-        for other in groups where other !== g {
-            let inIt = apps.filter { $0.bundleIdentifier.map { other.members.contains($0) } ?? false }
-            guard !inIt.isEmpty else { continue }
-            if m.items.count > 0 { m.addItem(.separator()) }
-            m.addItem(.sectionHeader(title: "Move from \(other.name)"))
-            for a in inIt { m.addItem(item(a, a.bundleIdentifier!)) }
+        for other in groups {
+            guard let items = moves[other.id] else { continue }
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "Move from \(other.name)"))
+            items.forEach(menu.addItem)
         }
-        m.addItem(.separator())
-        m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
-        return m
+        if menu.items.isEmpty { menu.addItem(disabledItem("No other windows are open")) }
+        menu.addItem(.separator())
+        menu.addItem(editGroupItem(g))
+    }
+
+    private func editGroupItem(_ g: TabGroup) -> NSMenuItem {
+        ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } }
     }
 
     func tabMenu(_ g: TabGroup, _ i: Int) -> NSMenu {
         let m = NSMenu()
-        guard g.members.indices.contains(i) else { return m }
-        let bid = g.members[i]
+        guard g.tabs.indices.contains(i) else { return m }
+        let tab = g.tabs[i], bid = tab.bid
         m.addItem(ActionItem(g.title == nil ? "Name This Group…" : "Rename “\(g.name)”…") { [weak g] in
             if let g { Huddle.shared.rename(g) }
         })
-        m.addItem(ActionItem("Edit Group…") { [weak g] in if let g { GroupEditor.show(editing: g) } })
+        m.addItem(editGroupItem(g))
         let icon = submenuItem("Group Icon", groupIconMenu(g))
         icon.image = GroupIcon.image(for: g)
         m.addItem(icon)
         m.addItem(.separator())
-        addSplitItems(m, g, for: bid)
+        addSplitItems(m, g, for: tab)
         m.addItem(.separator())
         let name = Apps.name(bid), running = Apps.running(bid) != nil
-        if running && !g.windowless.contains(bid) {
-            m.addItem(ActionItem("Close \(name) Window") { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } })
+        if running && tab.wid != nil {
+            m.addItem(ActionItem("Close Window") { [weak g] in if let g { Huddle.shared.closeWindow(tab, in: g) } })
         }
-        if running { m.addItem(ActionItem("Quit \(name)") { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } }) }
-        m.addItem(ActionItem("Remove \(name) from Group") { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } })
+        m.addItem(ActionItem("Remove Window from Group") { [weak g] in if let g { Huddle.shared.remove(tab, from: g) } })
+        if running { m.addItem(ActionItem("Quit \(name)") { [weak g] in if let g { Huddle.shared.quit(tab, in: g) } }) }
         m.addItem(ActionItem("Ungroup All") { [weak g] in if let g { Huddle.shared.dissolve(g) } })
         m.addItem(.separator())
-        m.addItem(submenuItem("Add App", addMenu(g)))
+        m.addItem(submenuItem("Add Window", AddWindowSubmenu(group: g)))
         return m
     }
 
@@ -75,21 +94,32 @@ extension Huddle {
         return m
     }
 
-    /// A group in the menu bar menu: go to it (its current tab) or straight to one of its tabs. Nothing else;
-    /// editing a group lives on its tabs' right-click menu.
+    /// A group in the menu bar menu can jump to a tab or accept windows if it is empty.
     func groupMenu(_ g: TabGroup) -> NSMenu {
         let m = NSMenu()
+        if g.tabs.isEmpty {
+            m.addItem(submenuItem("Add Window", AddWindowSubmenu(group: g)))
+            m.addItem(editGroupItem(g))
+            return m
+        }
         m.addItem(ActionItem("Go to \(g.name)") { [weak g] in
             if let g { Huddle.shared.switchTo(g, g.active, activate: true) }
         })
         m.addItem(.separator())
-        for (i, bid) in g.members.enumerated() {
-            var title = Apps.name(bid)
-            if let badge = DockBadges.current[bid] { title += badge.isEmpty ? "  •" : "  (\(badge))" }
+        for (i, t) in g.tabs.enumerated() {
+            var title = g.tabLabel(at: i)
+            let position = g.appPositions[i]
+            if g.placement.isSide, let windowTitle = t.shownTitle,
+               g.sidebarWidth >= sidebarMinTitles || position.count > 1 {
+                title += " — \(windowTitle)"
+            }
+            if position.showsUnreadBadge, let badge = DockBadges.current[t.bid] {
+                title += badge.isEmpty ? "  •" : "  (\(badge))"
+            }
             // ✓ the focused tab, – the other side of a split that's showing.
-            let state: NSControl.StateValue = i == g.active ? .on : g.shownMembers.contains(bid) ? .mixed : .off
-            m.addItem(ActionItem(title, image: Apps.icon(bid), state: state) { [weak g] in
-                if let g { Huddle.shared.switchTo(g, i, activate: true) }
+            let state: NSControl.StateValue = i == g.active ? .on : g.shownTabs.contains(t) ? .mixed : .off
+            m.addItem(ActionItem(title, image: Apps.icon(t.bid), state: state) { [weak g] in
+                if let g, let index = g.tabs.firstIndex(of: t) { Huddle.shared.switchTo(g, index, activate: true) }
             })
         }
         return m
@@ -107,19 +137,21 @@ extension Huddle {
 
         // The app you were using before clicking the menu bar icon.
         let front = NSWorkspace.shared.frontmostApplication
-        let fb = front?.activationPolicy == .regular ? front?.bundleIdentifier : nil
-        let frontBid = fb == me ? nil : fb
-        menu.addItem(ActionItem("New Group…") { GroupEditor.show(editing: nil, preselect: frontBid) })
-        if let frontBid {
-            if group(containing: frontBid) == nil, !groups.isEmpty {
-                let sub = NSMenu()
-                for g in groups {
-                    sub.addItem(ActionItem(g.name, image: Apps.icon(g.activeBid ?? "")) { [weak g] in
-                        if let g { Huddle.shared.add(frontBid, to: g) }
-                    })
-                }
-                menu.addItem(submenuItem("Add \(Apps.name(frontBid)) to", sub))
+        let frontBid = front?.activationPolicy == .regular ? front?.bundleIdentifier : nil
+        let focused = trusted && frontBid.map({ $0 != me }) == true ? front.flatMap(WindowChoice.focused) : nil
+        let wid = focused.flatMap(AX.windowID)
+        let frontGroup = wid.flatMap { tab(for: $0)?.group }
+        menu.addItem(ActionItem("New Group…") { GroupEditor.show(editing: nil, preselect: wid) })
+        if frontGroup == nil, !groups.isEmpty, let front, let bid = frontBid, let focused, let wid,
+           AX.acceptsTab(focused, hidden: front.isHidden) {
+            let choice = WindowChoice(app: front, bid: bid, window: focused, wid: wid)
+            let sub = NSMenu()
+            for g in groups {
+                sub.addItem(ActionItem(g.name, image: GroupIcon.image(for: g)) { [weak g] in
+                    if let g { Huddle.shared.add(choice, to: g) }
+                })
             }
+            menu.addItem(submenuItem("Add “\(choice.title)” to", sub))
         }
 
         if !groups.isEmpty {
@@ -128,7 +160,7 @@ extension Huddle {
             for g in groups {
                 let item = submenuItem(g.name, groupMenu(g))
                 item.image = GroupIcon.image(for: g)
-                if g.title != nil { item.toolTip = g.members.map(Apps.name).joined(separator: ", ") }
+                if g.title != nil { item.toolTip = g.bids.map(Apps.name).joined(separator: ", ") }
                 menu.addItem(item)
             }
         }
@@ -138,7 +170,7 @@ extension Huddle {
         // Vertical Tab Properties (Auto-Hide and how it reveals).
         let barMenu = NSMenu()
         if !groups.isEmpty {
-            if let fg = frontBid.flatMap({ group(containing: $0) }) {
+            if let fg = frontGroup {
                 barMenu.addItem(.sectionHeader(title: "Tab Location"))
                 for (p, title) in [(TabPlacement.top, "Top"), (.left, "Left"), (.right, "Right")] {
                     barMenu.addItem(ActionItem(title, state: fg.placement == p ? .on : .off) { [weak fg] in
@@ -211,7 +243,7 @@ extension Huddle {
     }
 
     func updateHotKeys() {
-        let wantGroups = trusted && groups.count >= 2
+        let wantGroups = trusted && nonemptyGroups.count >= 2
         if wantGroups == groupHotKeys.isEmpty {
             if wantGroups {
                 for (id, key) in [(UInt32(3), kVK_ANSI_J), (UInt32(4), kVK_ANSI_K)] {
@@ -226,7 +258,7 @@ extension Huddle {
             }
         }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let want = trusted && front.map { group(containing: $0) != nil } == true
+        let want = trusted && front.map(groupedBids.contains) == true
         guard want != !hotKeys.isEmpty else { return }
         if want {
             for (id, key) in [(UInt32(1), kVK_ANSI_J), (UInt32(2), kVK_ANSI_K)] {
@@ -239,5 +271,24 @@ extension Huddle {
             hotKeys.forEach { if let r = $0 { UnregisterEventHotKey(r) } }
             hotKeys.removeAll()
         }
+    }
+}
+
+
+/// Defers AX enumeration until the user opens this submenu.
+private final class AddWindowSubmenu: NSMenu, NSMenuDelegate {
+    private weak var group: TabGroup?
+
+    init(group: TabGroup) {
+        self.group = group
+        super.init(title: "Add Window")
+        addItem(disabledItem("No other windows are open"))
+        delegate = self
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        if let group { Huddle.shared.populateAddMenu(menu, for: group) }
     }
 }

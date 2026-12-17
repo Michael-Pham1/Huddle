@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 // MARK: - Tab view
 
 final class TabView: NSView, NSViewToolTipOwner {
-    enum Kind { case app, name, add }
+    enum Kind { case tab, name, add }
     /// Everything about a tab that can change while it's on the bar. The bar updates tabs in place
     /// with this instead of rebuilding them, so a badge or app-state change doesn't cancel a hover.
     struct State: Equatable {
@@ -17,18 +17,16 @@ final class TabView: NSView, NSViewToolTipOwner {
         var dimmed = false
         var opening = false            // shows a spinner in place of the icon
         var badge: String?
+        var iconNumber: Int?
         var tooltip: String?
-        var canQuit = false
         var canCloseWindow = false
     }
     let kind: Kind
-    let bid: String?
+    let tabID: UUID?                 // the window tab it shows
     /// A row in a sidebar (icon, name over the window's title) instead of a tab on the top bar.
     let vertical: Bool
     var onClick: (() -> Void)?
     var onOptionClick: (() -> Void)?       // ⌥-click: split view
-    // Hover buttons on an app tab (quit and close window only show when `state` allows them).
-    var onQuit: (() -> Void)?
     var onRemove: (() -> Void)?
     var onCloseWindow: (() -> Void)?
     var menuProvider: (() -> NSMenu)?
@@ -59,10 +57,9 @@ final class TabView: NSView, NSViewToolTipOwner {
         }
     }
     private(set) var state: State
-    private var title: String { state.title }
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
     /// The hover buttons appear only after the pointer has rested on the tab this long, so passing over
-    /// a tab can't quit, remove or close anything by accident.
+    /// a tab can't remove or close anything by accident.
     private static let buttonDelay: TimeInterval = 0.75
     private var buttonTimer: Timer?
     // The label makes room for the buttons only while they show, so tabs show more of the name otherwise.
@@ -72,25 +69,24 @@ final class TabView: NSView, NSViewToolTipOwner {
     private let subLabel = NSTextField(labelWithString: "")
     private let iconView = NSImageView()
     private let badgeView = BadgeView()
+    private var numberBadge: BadgeView?
     private var spinner: NSProgressIndicator?
     private var tips: [NSView.ToolTipTag: String] = [:]
 
     private struct HoverButton { let image: NSImage?; let tip: String; let action: () -> Void }
-    private static let quitImage = NSImage(systemSymbolName: "power", accessibilityDescription: "Quit")
     private static let closeImage = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close window")
     private static let removeImage = NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "Remove from group")   // pop it out of the group
     /// Size and weight for the button symbols. Combined with the color in draw(): a configuration
     /// with only a color would replace this one, and the symbols would draw at the default size.
     private static let symbolSize = NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
-    /// Left to right (the owner's order): quit, close window, remove from group.
+    /// Left to right (the owner's order): close window, remove from group.
     private var buttons: [HoverButton] {
-        guard kind == .app, !iconOnly else { return [] }
+        guard kind == .tab, !iconOnly else { return [] }
         var b: [HoverButton] = []
-        if state.canQuit, let onQuit { b.append(HoverButton(image: Self.quitImage, tip: "Quit \(title)", action: onQuit)) }
         if state.canCloseWindow, let onCloseWindow {
-            b.append(HoverButton(image: Self.closeImage, tip: "Close \(title) window", action: onCloseWindow))
+            b.append(HoverButton(image: Self.closeImage, tip: "Close Window", action: onCloseWindow))
         }
-        if let onRemove { b.append(HoverButton(image: Self.removeImage, tip: "Remove \(title) from group", action: onRemove)) }
+        if let onRemove { b.append(HoverButton(image: Self.removeImage, tip: "Remove from Group (keeps it open)", action: onRemove)) }
         return b
     }
     private func buttonRect(_ i: Int, of n: Int) -> NSRect {
@@ -106,19 +102,19 @@ final class TabView: NSView, NSViewToolTipOwner {
     /// Width that fits the whole title (used for the group-name label).
     var fittingWidth: CGFloat { label.intrinsicContentSize.width + 20 }
 
-    init(kind: Kind, bid: String? = nil, icon: NSImage? = nil, vertical: Bool = false, state: State) {
+    init(kind: Kind, tabID: UUID? = nil, icon: NSImage? = nil, vertical: Bool = false, state: State) {
         self.kind = kind
-        self.bid = bid
+        self.tabID = tabID
         self.vertical = vertical
         self.state = state
         super.init(frame: .zero)
         if let icon {
             iconView.image = icon
             iconView.imageScaling = .scaleProportionallyUpOrDown     // the 16 pt app icons draw at 20 pt in a sidebar
-            iconView.contentTintColor = .secondaryLabelColor          // only affects symbols (the Add App row's +)
+            iconView.contentTintColor = .secondaryLabelColor          // only affects symbols (the Add Window row's +)
             addSubview(iconView)
         }
-        if kind == .app {
+        if kind == .tab {
             badgeView.isHidden = true
             addSubview(badgeView)
             subLabel.lineBreakMode = .byTruncatingTail
@@ -126,7 +122,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             addSubview(subLabel)
         }
         label.lineBreakMode = .byTruncatingTail
-        label.alignment = kind == .app || vertical ? .left : .center
+        label.alignment = kind == .tab || vertical ? .left : .center
         addSubview(label)
         render()
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
@@ -158,7 +154,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             s.removeFromSuperview()
             spinner = nil
         }
-        if kind == .app {
+        if kind == .tab {
             badgeView.isHidden = state.badge == nil
             badgeView.text = state.badge ?? ""
         }
@@ -172,7 +168,7 @@ final class TabView: NSView, NSViewToolTipOwner {
     private func styleLabel() {
         let size: CGFloat = 12
         switch kind {
-        case .app:
+        case .tab:
             label.font = .systemFont(ofSize: size, weight: active ? .semibold : .regular)
             label.textColor = state.dimmed ? .tertiaryLabelColor : (active || shown ? .labelColor : .secondaryLabelColor)
             subLabel.font = .systemFont(ofSize: 10.5)
@@ -191,10 +187,10 @@ final class TabView: NSView, NSViewToolTipOwner {
         defer { updateToolTips() }
         let h = bounds.height
         let lh = label.intrinsicContentSize.height
-        guard kind == .app else {
+        guard kind == .tab else {
             if vertical && kind == .add {
-                // "+ Add App", lined up with the rows' icons and names. Icons only: just the +.
-                // The + stays small, centred where the rows' (bigger) icons sit, so "Add App" lines up with
+                // "+ Add Window", lined up with the rows' icons and names. Icons only: just the +.
+                // The + stays small, centred where the rows' (bigger) icons sit, so "Add Window" lines up with
                 // the app names.
                 let s: CGFloat = 20, slot: CGFloat = 26
                 let strip = iconStrip > 0 && !iconOnly
@@ -239,6 +235,21 @@ final class TabView: NSView, NSViewToolTipOwner {
             }
         }
         spinner?.frame = iconView.frame
+        // The number uses the lower-left corner. The unread badge uses the upper-right.
+        if iconOnly, !state.opening, let number = state.iconNumber {
+            let badge = numberBadge ?? BadgeView()
+            if numberBadge == nil {
+                badge.fillColor = .darkGray
+                numberBadge = badge
+                addSubview(badge)
+            }
+            badge.text = String(number)
+            badge.frame = NSRect(origin: NSPoint(x: iconView.frame.minX - 2, y: iconView.frame.minY - 2),
+                                 size: badge.size)
+            badge.isHidden = false
+        } else {
+            numberBadge?.isHidden = true
+        }
         // Badge sits on the icon's top-right corner, like on the Dock.
         let b = badgeView.size
         badgeView.frame = NSRect(x: iconView.frame.maxX - (b.width < 10 ? 5 : 8),
@@ -280,10 +291,7 @@ final class TabView: NSView, NSViewToolTipOwner {
             rest.size.width = max(0, buttonRect(0, of: b.count).minX - 2)
             for (i, button) in b.enumerated() { tips[addToolTip(buttonRect(i, of: b.count), owner: self, userData: nil)] = button.tip }
         }
-        let full = state.subtitle.map { "\(title) — \($0)" } ?? title      // icons only: name and window title
-        // Icons only, or a narrow sidebar with no room for the title: the tooltip has it.
-        let hidden = iconOnly || (vertical && !showsSubtitle && state.subtitle != nil)
-        if let t = state.tooltip ?? (hidden ? full : nil) { tips[addToolTip(rest, owner: self, userData: nil)] = t }
+        if let t = state.tooltip { tips[addToolTip(rest, owner: self, userData: nil)] = t }
     }
     func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint, userData data: UnsafeMutableRawPointer?) -> String {
         tips[tag] ?? ""
@@ -361,7 +369,7 @@ final class TabView: NSView, NSViewToolTipOwner {
     }
     override func rightMouseDown(with event: NSEvent) {
         NSApp.preventWindowOrdering()
-        // At a screen point, not tied to the bar's window (see the + button in TabBar.rebuild).
-        if let m = menuProvider?() { m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+        let point = NSEvent.mouseLocation
+        if let m = menuProvider?() { popUpBarMenu(m, at: point) }
     }
 }

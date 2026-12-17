@@ -1,4 +1,4 @@
-// Tests for the pure layout code (Sources/Layout.swift). Run with ./test.sh.
+// Tests for the pure code (Sources/Layout.swift, Sources/Saved.swift). Run with ./test.sh.
 // A tiny harness: XCTest needs Xcode, which isn't usable on this machine (see build.sh).
 
 import AppKit
@@ -177,6 +177,232 @@ do {
     check(f.overlay, "a floating sidebar is an overlay")
     same(f.panel.maxX, win.maxX, "a floating right sidebar sits inside the window's edge")
     check(f.glassHidden.minX >= f.panel.width, "hidden glass is parked past the panel's edge")
+}
+
+// MARK: Saved groups (Sources/Saved.swift)
+
+do {
+    func decode<T: Decodable>(_ type: T.Type, _ json: String) -> T? { try? JSONDecoder().decode(T.self, from: Data(json.utf8)) }
+    let always = { (_: SavedTab) in true }
+
+    // A save from main's build (no tabs): one tab per member, no window, the same active app and split.
+    let old = """
+    {"title":"Messaging","id":"773EBF29-C6CE-48A9-B4A2-E67A1FDF7369","members":["a","b","c"],"active":1,
+     "frame":[[-1418,158],[1418,922]],"placement":"left","sidebarWidth":52,"symbol":"bubble.left.and.bubble.right",
+     "split":["c","a"],"ratio":0.4}
+    """
+    if let g = decode(SavedGroup.self, old) {
+        let r = g.restore(sameRun: always)
+        check(r.tabs.map(\.bid) == ["a", "b", "c"], "old save: a tab per member, in order")
+        check(r.tabs.allSatisfy { $0.wid == nil && $0.title == nil }, "old save: tabs have no window yet")
+        check(Set(r.tabs.map(\.id)).count == 3, "old save: every tab gets its own id")
+        check(r.active == 1, "old save: the active app's tab is active")
+        check(r.split == [r.tabs[2].id, r.tabs[0].id], "old save: the split's apps become its tabs")
+    } else { check(false, "main's save format decodes") }
+    if let g = decode(SavedGroup.self, #"{"id":"773EBF29-C6CE-48A9-B4A2-E67A1FDF7369","members":["a","b"],"active":7}"#) {
+        check(g.restore(sameRun: always).active == 1, "an active index past the end goes to the last tab")
+        check(g.restore(sameRun: always).split == nil, "no split saved, none restored")
+    } else { check(false, "a minimal old save decodes") }
+
+    // A save with tabs: they come back as saved, and main's build can still read it.
+    let launched = Date(timeIntervalSinceReferenceDate: 819092432.911824)
+    let ta = SavedTab(id: UUID(), bid: "a", wid: 44201, pid: 47869, launchDate: launched, title: "general - Discord")
+    let tb = SavedTab(id: UUID(), bid: "b", wid: 1234, pid: 500, launchDate: launched, title: nil)
+    var new = SavedGroup(title: nil, id: UUID(), members: ["a", "b"], active: 1, frame: CGRect(x: 1, y: 2, width: 3, height: 4),
+                         split: ["a", "b"], ratio: 0.5, placement: nil, sidebarWidth: 160, symbol: nil,
+                         tabs: [ta, tb], activeTab: tb.id, splitTabs: [ta.id, tb.id])
+    if let data = try? JSONEncoder().encode(new), let back = try? JSONDecoder().decode(SavedGroup.self, from: data) {
+        check(back.tabs == [ta, tb], "tabs round-trip (window number, pid, launch date and title)")
+        check(back.tabs?.first?.launchDate == launched, "a launch date comes back exactly (window numbers are matched on it)")
+        let r = back.restore(sameRun: always)
+        check(r.tabs.map(\.id) == [ta.id, tb.id] && r.active == 1 && r.split == [ta.id, tb.id], "tabs, active tab and split restore by id")
+        let other = back.restore { $0.pid == 47869 }
+        check(other.tabs[0].wid == 44201 && other.tabs[1].wid == nil, "a window number is dropped once its app isn't the same run")
+        // What main's build decodes (its SavedGroup, before window tabs).
+        struct MainSavedGroup: Decodable { var title: String?; var id: UUID; var members: [String]; var active: Int; var frame: CGRect?
+                                           var split: [String]?; var ratio: Double?; var placement: String?; var sidebarWidth: Double?; var symbol: String? }
+        let main = try? JSONDecoder().decode(MainSavedGroup.self, from: data)
+        check(main?.members == ["a", "b"] && main?.active == 1 && main?.split == ["a", "b"] && main?.sidebarWidth == 160,
+              "main's build still reads the members, active app and split")
+    } else { check(false, "a save with tabs round-trips") }
+    var sameApp = new
+    let secondWindow = SavedTab(id: tb.id, bid: ta.bid, wid: 44214, pid: ta.pid, launchDate: launched, title: "Stream")
+    sameApp.tabs = [ta, secondWindow]
+    sameApp.members = [ta.bid]
+    sameApp.active = 0
+    sameApp.split = nil
+    if let data = try? JSONEncoder().encode(sameApp), let back = try? JSONDecoder().decode(SavedGroup.self, from: data) {
+        let restored = back.restore(sameRun: always)
+        check(back.split == nil && restored.tabs == [ta, secondWindow] && restored.active == 1 &&
+              restored.split == [ta.id, secondWindow.id], "a same-app split restores both window identities")
+    } else { check(false, "a saved same-app split round-trips") }
+    new.activeTab = UUID()          // a tab id that's gone: fall back to the active app
+    check(new.restore(sameRun: always).active == 1, "an unknown active tab falls back to the active app")
+}
+
+do {
+    func eligible(_ role: String? = "AXWindow", _ subrole: String? = "AXStandardWindow",
+                  hidden: Bool = false, resizable: Bool = true, minimize: Bool = true,
+                  size: CGSize = CGSize(width: 300, height: 200)) -> Bool {
+        WindowTabs.accepts(role: role, subrole: subrole, hidden: hidden, resizable: resizable,
+                           hasMinimizeButton: minimize, size: size)
+    }
+    check(eligible(), "a resizable standard window qualifies at the minimum size")
+    check(eligible("AXWindow", nil), "a window without a subrole can qualify")
+    check(eligible("AXWindow", "AXDialog", hidden: true), "a hidden app's dialog can qualify")
+    check(!eligible("AXWindow", "AXDialog"), "a visible dialog is skipped")
+    check(!eligible("AXWindow", "AXDialog", hidden: true, minimize: false), "a hidden dialog needs a minimize button")
+    check(!eligible("AXSheet"), "sheets are skipped")
+    check(!eligible(resizable: false), "fixed-size windows are skipped")
+    check(!eligible(size: CGSize(width: 299, height: 200)), "narrow windows are skipped")
+    check(!eligible(size: CGSize(width: 300, height: 199)), "short windows are skipped")
+
+    let a = UUID(), b = UUID(), c = UUID(), other = UUID()
+    check(WindowTabs.destination(in: [a, b, c], lastFocused: c, front: b) == c, "last-focused member wins")
+    check(WindowTabs.destination(in: [a, b, c], lastFocused: other, front: b) == b, "front member is the fallback")
+    check(WindowTabs.destination(in: [a, b, c], lastFocused: nil, front: other) == a, "first member is the last fallback")
+    check(WindowTabs.destination(in: [], lastFocused: a, front: b) == nil, "ungrouped apps have no destination")
+    check(WindowTabs.insertionIndex(for: "a", in: ["a", "b", "a", "c"]) == 3, "new tab goes after the app's last tab")
+    check(WindowTabs.insertionIndex(for: "b", in: ["a", "b"]) == 2, "an app at the end stays adjacent")
+
+    let presence: [UInt32: Bool] = [1: true, 2: false]
+    check(!WindowTabs.isMissing(nil, from: presence), "a waiting tab has no window to close")
+    check(!WindowTabs.isMissing(1, from: nil), "a failed server lookup cannot confirm a close")
+    check(!WindowTabs.isMissing(1, from: presence), "an on-screen window is present")
+    check(!WindowTabs.isMissing(2, from: presence), "an off-screen window is present")
+    check(WindowTabs.isMissing(3, from: presence), "the server confirms the numbered window is gone")
+    check(!WindowTabs.canVerifyRetainedClose(hidden: true, minimized: false, space: 5, activeSpace: 5),
+          "a hidden app may lose its AX element while its window remains open")
+    check(!WindowTabs.canVerifyRetainedClose(hidden: false, minimized: true, space: 5, activeSpace: 5),
+          "a minimized window stays grouped")
+    check(!WindowTabs.canVerifyRetainedClose(hidden: false, minimized: false, space: 848, activeSpace: 5),
+          "a window on another Space or display stays grouped")
+    check(!WindowTabs.canVerifyRetainedClose(hidden: false, minimized: false, space: nil, activeSpace: 5),
+          "unknown Space cannot confirm a retained close")
+    check(WindowTabs.canVerifyRetainedClose(hidden: false, minimized: false, space: 5, activeSpace: 5),
+          "a retained window on the active Space is eligible for AX confirmation")
+}
+
+let sharedNativeFrame = CGRect(x: 100, y: 100, width: 400, height: 300)
+let otherNativeFrame = sharedNativeFrame.offsetBy(dx: 29, dy: 29)
+let nativeSet = WindowTabs.NativeSelection(wid: 12, otherTitles: ["Document A", "Untitled"], frame: sharedNativeFrame)
+let otherNativeSet = WindowTabs.NativeSelection(wid: 23, otherTitles: ["Document B", "Untitled"], frame: otherNativeFrame)
+let nativeSets = [nativeSet, otherNativeSet]
+let ambiguousTitle = WindowTabs.nativeSelections(title: "Untitled", in: nativeSets)
+check(WindowTabs.nativeSelection(from: WindowTabs.nativeSelections(title: "Document A", in: nativeSets)) == 12,
+      "an unlisted saved document can recover its tab set's selected window")
+check(WindowTabs.nativeSelection(from: ambiguousTitle) == nil,
+      "same titles in different tab sets cannot identify a window")
+check(WindowTabs.nativeSelection(from: ambiguousTitle, formerFrame: otherNativeFrame) == 23,
+      "the former window's frame can distinguish multiple tab sets with the same title")
+check(WindowTabs.nativeSelections(title: nil, in: nativeSets).isEmpty,
+      "a missing title cannot match arbitrary native tabs")
+check(WindowTabs.nativeOwner(selected: 23, previous: 12, active: 12, merged: [12, 44]) == 23,
+      "when grouped windows merge, the selected window keeps its Huddle owner")
+check(WindowTabs.nativeOwner(selected: nil, previous: 12, active: 44, merged: [12, 44]) == 12,
+      "a stable native bar keeps its owner when a new document becomes selected")
+check(WindowTabs.remainingNativeWindow(old: sharedNativeFrame,
+      candidates: [(12, sharedNativeFrame), (23, sharedNativeFrame.offsetBy(dx: 29, dy: 29))]) == 12,
+      "the tab set stays with the window that stayed in the shared frame after a detach")
+check(WindowTabs.remainingNativeWindow(old: sharedNativeFrame,
+      candidates: [(12, sharedNativeFrame), (23, sharedNativeFrame)]) == nil,
+      "identically placed windows do not establish which one belonged to a vanished tab set")
+
+let appPositions = WindowTabs.appPositions(in: ["a", "b", "a", "a", "c", "b"])
+check(appPositions.map(\.count) == [3, 2, 3, 3, 1, 2], "tab label mode counts each app's windows")
+check(appPositions.map(\.iconNumber) == [nil, nil, 2, 3, nil, 2], "icons number only the second and later windows of each app")
+check(appPositions.map(\.showsUnreadBadge) == [true, true, false, false, true, false], "unread badges belong to each app's first tab")
+check(WindowTabs.appPositions(in: ["a"]).first?.showsUnreadBadge == true, "an app gets a fresh first tab in another group")
+check(WindowTabs.appPositions(in: []).isEmpty, "an empty group has no label or badge positions")
+
+for sibling in [false, true] {
+    for otherGroup in [false, true] {
+        for freedWindow in [false, true] {
+            let expected: WindowTabs.PutAway = sibling ? .stack : (otherGroup || freedWindow ? .minimize : .hideApp)
+            check(WindowTabs.putAway(showsSibling: sibling, showsOtherGroup: otherGroup,
+                                     showsFreedWindow: freedWindow) == expected,
+                  "put-away table: sibling \(sibling), other group \(otherGroup), freed \(freedWindow)")
+        }
+    }
+}
+
+do {
+    let launch = Date(timeIntervalSince1970: 1_000)
+    let freed = SavedFreedWindow(wid: 42, bid: "com.example.app", pid: 123, launchDate: launch)
+    let restored = try! JSONDecoder().decode(SavedFreedWindow.self, from: JSONEncoder().encode(freed))
+    check(restored == freed, "freed window round-trips with its window number and app run")
+    check(restored.matches(pid: 123, launchDate: launch), "same process run retains its freed window")
+    check(!restored.matches(pid: 124, launchDate: launch), "a different PID cannot reclaim a freed window")
+    check(!restored.matches(pid: 123, launchDate: launch.addingTimeInterval(1)), "a reused PID cannot reclaim a freed window")
+    check(!restored.matches(pid: 123, launchDate: nil), "a missing launch date cannot match a freed window")
+}
+
+do {
+    let launch = Date(timeIntervalSinceReferenceDate: 100)
+    let chat = SavedTab(id: UUID(), bid: "discord", wid: 1, pid: 23, launchDate: launch, title: "Chat")
+    let stream = SavedTab(id: UUID(), bid: "discord", wid: 2, pid: 23, launchDate: launch, title: "Stream — Discord")
+    let missing = SavedTab(id: UUID(), bid: "discord", title: "Missing")
+    let windows: [TabRestore.Window] = [.init(wid: 2, title: "Chat"), .init(wid: 1, title: "Stream"),
+                                        .init(wid: 3, title: "Another window")]
+    func match(_ tabs: [SavedTab], _ windows: [TabRestore.Window], pid: pid_t = 23, date: Date? = nil,
+               finalize: Bool = false, reserved: Set<CGWindowID> = [], bound: Bool = false,
+               preferred: UUID? = nil) -> TabRestore.Result {
+        TabRestore.match(tabs, windows: windows, pid: pid, launchDate: date, appName: "Discord",
+                         reserved: reserved, finalize: finalize, hasBoundTab: bound, preferred: preferred)
+    }
+
+    let sameRun = match([chat, stream], windows, date: launch)
+    check(sameRun.matches == [chat.id: 1, stream.id: 2] && sameRun.extras == [3],
+          "restore gives matching window numbers priority over contradictory titles")
+    let newRun = match([chat, stream], windows, date: launch.addingTimeInterval(1))
+    check(newRun.matches == [chat.id: 2, stream.id: 1] && newRun.extras == [3],
+          "restore falls back to exact and cleaned titles when launch date changes despite reused PID")
+    check(match([chat, stream], windows, pid: 24, date: launch).matches == newRun.matches,
+          "restore requires both PID and launch date")
+    var oldIdentity = chat
+    oldIdentity.launchDate = nil
+    check(match([oldIdentity], windows).matches == [chat.id: 2],
+          "a missing launch date does not let restore trust a window number")
+
+    let sameCleanedTitle = SavedTab(id: UUID(), bid: "discord", title: "Chat | Discord")
+    let exactFirst = match([sameCleanedTitle, chat], [.init(wid: 10, title: "Chat")])
+    check(exactFirst.matches == [chat.id: 10], "restore runs all exact title matches before cleaned matches")
+
+    let early = match([chat, stream, missing], [.init(wid: 2, title: "Chat"), .init(wid: 4, title: "Discord Popout")])
+    check(early.matches == [chat.id: 2] && early.extras.isEmpty && early.drops.isEmpty,
+          "an unsettled window waits for its title and waiting tabs survive the grace")
+    let retitled = match([stream, missing], [.init(wid: 4, title: "Stream")], bound: true)
+    check(retitled.matches == [stream.id: 4] && retitled.drops.isEmpty,
+          "a title notification can finish a match during grace")
+    let filled = match([stream, missing], [.init(wid: 4, title: "Different"), .init(wid: 5, title: "Another"),
+                                           .init(wid: 6, title: "Extra")], finalize: true)
+    check(filled.matches == [stream.id: 4, missing.id: 5] && filled.extras == [6] && filled.drops.isEmpty,
+          "the deadline fills tabs and inserts extra windows in order")
+    let legacy = SavedTab(id: UUID(), bid: "discord")
+    let legacyResult = match([legacy], windows)
+    check(legacyResult.matches == [legacy.id: 2] && legacyResult.extras == [1, 3],
+          "an untitled legacy member fills from enumeration order with remaining windows as extras")
+    let dropped = match([stream, missing], [.init(wid: 4, title: "Stream")], finalize: true)
+    check(dropped.matches == [stream.id: 4] && dropped.drops == [missing.id],
+          "only the unmatched saved tab is dropped when a window bound")
+    check(match([stream, missing], [], finalize: true, preferred: missing.id).drops == [stream.id],
+          "the selected waiting tab survives when its running app has no window")
+    check(match([missing], [], finalize: true, bound: true).drops == [missing.id],
+          "a bound window lets the last unmatched tab drop")
+    let offSpace = match([chat, missing], [], date: launch, finalize: true, reserved: [1])
+    check(offSpace.matches.isEmpty && offSpace.drops == [missing.id],
+          "a live same-run window that AX cannot reach stays reserved across the grace deadline")
+
+    var grace = RestoreGrace(duration: 10)
+    check(!grace.expired(at: 500, locked: true) && grace.timeLeft(at: 500) == 10,
+          "starting while locked leaves the full grace for unlock")
+    grace.resume(at: 500)
+    grace.pause(at: 503)
+    check(!grace.expired(at: 630, locked: true) && grace.timeLeft(at: 630) == 7,
+          "a lock in the middle of grace stops the countdown")
+    grace.resume(at: 630)
+    check(!grace.expired(at: 636, locked: false) && !grace.expired(at: 637, locked: true) &&
+          grace.expired(at: 637, locked: false), "only unlocked time can reach the drop deadline")
 }
 
 print(failures == 0 ? "All \(checks) checks passed." : "\(failures) of \(checks) checks failed.")

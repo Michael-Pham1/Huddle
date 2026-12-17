@@ -14,14 +14,15 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
     private weak var group: TabGroup?
     private let isNew: Bool
     private let previousApp: NSRunningApplication?
+    private let preselect: CGWindowID?
     private let nameField = NSTextField()
     private let iconPopup = NSPopUpButton()
     private let list = NSStackView()
     private let saveButton: NSButton
-    private var rows: [(bid: String, check: NSButton)] = []
+    private var rows: [(window: WindowChoice, check: NSButton)] = []
     private var returnFocus = true
 
-    static func show(editing g: TabGroup?, preselect: String? = nil) {
+    static func show(editing g: TabGroup?, preselect: CGWindowID? = nil) {
         current?.window.close()
         let e = GroupEditor(group: g, preselect: preselect)
         current = e
@@ -31,8 +32,9 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         e.window.makeFirstResponder(e.nameField)
     }
 
-    private init(group: TabGroup?, preselect: String?) {
+    init(group: TabGroup?, preselect: CGWindowID?) {
         self.group = group
+        self.preselect = preselect
         isNew = group == nil
         previousApp = NSWorkspace.shared.frontmostApplication
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 500),
@@ -61,13 +63,12 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         if let sym = group?.symbol, let i = iconPopup.itemArray.firstIndex(where: { $0.representedObject as? String == sym }) {
             iconPopup.selectItem(at: i)
         }
-        updateLetterIcon()
         let nameRow = NSStackView(views: [nameField, iconPopup])
         nameRow.orientation = .horizontal
         nameRow.spacing = 8
 
-        let appsLabel = NSTextField(labelWithString: "Apps")
-        appsLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        let windowsLabel = NSTextField(labelWithString: "Windows")
+        windowsLabel.font = .systemFont(ofSize: 13, weight: .semibold)
 
         list.orientation = .vertical
         list.alignment = .leading
@@ -83,7 +84,7 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         scroll.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             list.leadingAnchor.constraint(equalTo: doc.leadingAnchor, constant: 10),
-            list.trailingAnchor.constraint(lessThanOrEqualTo: doc.trailingAnchor, constant: -10),
+            list.trailingAnchor.constraint(equalTo: doc.trailingAnchor, constant: -10),
             list.topAnchor.constraint(equalTo: doc.topAnchor, constant: 8),
             list.bottomAnchor.constraint(equalTo: doc.bottomAnchor, constant: -8),
             doc.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
@@ -91,12 +92,6 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             doc.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
         ])
 
-        let hint = NSTextField(wrappingLabelWithString:
-            "Apps stay in their group after they quit. When one opens again, Huddle tucks it back into the group.")
-        hint.font = .systemFont(ofSize: 11)
-        hint.textColor = .secondaryLabelColor
-
-        let addOther = NSButton(title: "Add Other App…", target: self, action: #selector(addOther))
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel))
         cancel.keyEquivalent = "\u{1b}"
         saveButton.target = self
@@ -104,15 +99,15 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
         saveButton.keyEquivalent = "\r"
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttons = NSStackView(views: [addOther, spacer, cancel, saveButton])
+        let buttons = NSStackView(views: [spacer, cancel, saveButton])
         buttons.orientation = .horizontal
 
-        let content = NSStackView(views: [nameLabel, nameRow, appsLabel, scroll, hint, buttons])
+        let content = NSStackView(views: [nameLabel, nameRow, windowsLabel, scroll, buttons])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
         content.setCustomSpacing(16, after: nameRow)
-        content.setCustomSpacing(12, after: hint)
+        content.setCustomSpacing(12, after: scroll)
         content.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         content.translatesAutoresizingMaskIntoConstraints = false
         let root = NSView()
@@ -127,89 +122,72 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             nameRow.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             scroll.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             scroll.heightAnchor.constraint(equalToConstant: 260),
-            hint.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
             buttons.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
         ])
 
-        // Current members first (checked), then every other open app.
-        for bid in group?.members ?? [] { addRow(bid, checked: true) }
-        for app in Apps.candidates(excluding: Set(group?.members ?? [])) {
-            if let bid = app.bundleIdentifier { addRow(bid, checked: bid == preselect) }
+        for section in WindowChoice.sections() {
+            let header = NSTextField(labelWithString: section.name)
+            header.font = .systemFont(ofSize: 13, weight: .semibold)
+            let icon = NSImageView(image: section.icon ?? NSImage())
+            icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
+            icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
+            let heading = NSStackView(views: [icon, header])
+            list.addArrangedSubview(heading)
+            for choice in section.windows { addRow(choice, preselect: preselect) }
         }
+        updateLetterIcon()
         updateSave()
     }
 
-    private func addRow(_ bid: String, checked: Bool) {
-        if let r = rows.first(where: { $0.bid == bid }) { r.check.state = .on; return }
-        let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggled))
-        let title = NSMutableAttributedString()
-        if let icon = Apps.icon(bid) {
-            let att = NSTextAttachment()
-            att.image = icon
-            att.bounds = NSRect(x: 0, y: -3, width: 16, height: 16)
-            title.append(NSAttributedString(attachment: att))
-            title.append(NSAttributedString(string: "  "))
+    private func addRow(_ choice: WindowChoice, preselect: CGWindowID?) {
+        let owner = Huddle.shared.tab(for: choice.wid)?.group
+        let check = NSButton(checkboxWithTitle: choice.title, target: self, action: #selector(toggled))
+        check.lineBreakMode = .byTruncatingTail
+        check.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        check.toolTip = choice.title
+        check.state = (owner != nil && owner === group) || choice.wid == preselect ? .on : .off
+
+        var columns: [NSView] = [check]
+        if let owner, owner !== group {
+            let note = NSTextField(labelWithString: "in \(owner.name)")
+            note.font = .systemFont(ofSize: 11)
+            note.textColor = .secondaryLabelColor
+            columns.append(note)
         }
-        title.append(NSAttributedString(string: Apps.name(bid), attributes: [.font: NSFont.systemFont(ofSize: 13)]))
-        check.attributedTitle = title
-        check.state = checked ? .on : .off
-
-        var note = ""
-        if let other = Huddle.shared.group(containing: bid), other !== group { note = "in \(other.name)" }
-        else if Apps.running(bid) == nil { note = "not open" }
-        let noteLabel = NSTextField(labelWithString: note)
-        noteLabel.font = .systemFont(ofSize: 11)
-        noteLabel.textColor = .secondaryLabelColor
-
-        let row = NSStackView(views: [check, noteLabel])
-        row.orientation = .horizontal
+        let row = NSStackView(views: columns)
         row.spacing = 8
         list.addArrangedSubview(row)
-        rows.append((bid, check))
+        row.widthAnchor.constraint(lessThanOrEqualTo: list.widthAnchor).isActive = true
+        rows.append((choice, check))
     }
 
-    private var checked: [String] { rows.filter { $0.check.state == .on }.map(\.bid) }
+    private var checked: [WindowChoice] { rows.filter { $0.check.state == .on }.map(\.window) }
 
     private func updateSave() {
-        saveButton.isEnabled = checked.count >= 2
-        saveButton.toolTip = checked.count >= 2 ? nil : "Pick at least two apps"
+        saveButton.isEnabled = !checked.isEmpty || !nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    @objc private func toggled() { updateSave() }
+    @objc private func toggled() { updateLetterIcon(); updateSave() }
 
     /// The Letter choice shows the letter the name starts with (or the first app's, with no name).
     private func updateLetterIcon() {
         let t = nameField.stringValue.trimmingCharacters(in: .whitespaces)
-        let source = t.isEmpty ? (checked.first.map(Apps.name) ?? "") : t
+        let source = t.isEmpty ? (checked.first.map { Apps.name($0.bid) } ?? "") : t
         let letter = source.first.map { String($0).uppercased() } ?? "?"
         iconPopup.item(at: 0)?.image = GroupIcon.image(symbol: nil, letter: letter)
     }
-    func controlTextDidChange(_ obj: Notification) { updateLetterIcon() }
-
-    @objc private func addOther() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.application]
-        panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        panel.allowsMultipleSelection = true
-        panel.prompt = "Add"
-        panel.beginSheetModal(for: window) { [weak self] result in
-            guard let self, result == .OK else { return }
-            for url in panel.urls {
-                if let bid = Bundle(url: url)?.bundleIdentifier, bid != Bundle.main.bundleIdentifier { self.addRow(bid, checked: true) }
-            }
-            self.updateSave()
-        }
-    }
+    func controlTextDidChange(_ obj: Notification) { updateLetterIcon(); updateSave() }
 
     @objc private func save() {
         let t = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let members = checked
-        guard members.count >= 2 else { return }
+        let selected = checked
+        guard !selected.isEmpty || !t.isEmpty else { return }
         if !isNew && group == nil { window.close(); return }   // group was removed meanwhile
-        returnFocus = false
+        returnFocus = selected.isEmpty
         window.close()
-        Huddle.shared.applyEditor(group: group, members: members, title: t.isEmpty ? nil : t,
-                                  symbol: iconPopup.selectedItem?.representedObject as? String, anchor: previousApp?.bundleIdentifier)
+        Huddle.shared.applyEditor(group: group, selected: selected, listed: Set(rows.map { $0.window.wid }),
+                                  title: t.isEmpty ? nil : t, symbol: iconPopup.selectedItem?.representedObject as? String,
+                                  anchor: preselect)
     }
 
     @objc private func cancel() { window.close() }

@@ -10,9 +10,17 @@ import UniformTypeIdentifiers
 final class TabBar: NSPanel, NSTextFieldDelegate {
     weak var group: TabGroup?
 
-    private var layoutKey = ""
-    private var activeBid: String?
-    private var pair: [String] = []          // the group's split (left, right), if any
+    /// When the layout changes, reuse each view whose tab is still here.
+    private struct LayoutKey: Equatable {
+        var title: String?
+        var tabs: [Tab]
+        var left: Tab?
+        var right: Tab?
+        var placement: TabPlacement
+    }
+    private var layoutKey: LayoutKey?
+    private var activeTab: UUID?
+    private var pair: [UUID] = []            // the group's split (left, right), if any
     private var pairLive = false             // both sides are on screen
     private var background: NSView              // the glass (or solid color); it can slide within the panel (Auto-Hide → Slide)
     private let root = BarContent()              // the panel's content: clear, holds the glass
@@ -48,8 +56,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
     private var nameField: NSTextField?      // renaming the group in place, over its name
     private let nameBox = FillView()         // the field's rounded background, with room around the text
-    /// At the sidebar's bottom: set its width to icons only, the narrowest with names, or the narrowest with
-    /// window titles. Stacked in the icons-only strip, side by side otherwise.
+    /// At the sidebar's bottom: switch between icons only and names with window titles.
     private let sizeButtons = [
         SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
         SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
@@ -58,7 +65,12 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// more groups. Top bar: after the group's name, before the tabs. Sidebar: at the bottom above the width
     /// buttons, in a row when wide and stacked in the icons-only strip.
     private var switchButtons: [GroupSwitchButton] = []
-    private var switcherKey = ""
+    private struct SwitcherItem: Equatable {
+        let id: UUID
+        let name: String
+        let symbol: String?
+    }
+    private var switcherItems: [SwitcherItem] = []
     private let switcherDivider = FillView()
     /// Sidebar: room above and below the switcher, with its line halfway.
     private let switcherPad: CGFloat = 17
@@ -66,8 +78,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var lastWindowFrame: CGRect?
     /// The Space Huddle last put the panel on (nil once it's ordered out).
     var space: UInt64?
-    /// Window titles are on screen: a sidebar wide enough for them, or expanded on hover.
-    var showsTitles: Bool { vertical && (sideWidth >= sidebarMinTitles || expanding) }
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
     private var shownWidth: CGFloat { expanding ? max(sideWidth, expander.width) : sideWidth }
 
@@ -206,37 +216,40 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     func update(_ g: TabGroup) {
         group = g
         guard draggingTab == nil else { return }      // don't rebuild under a tab being dragged
-        // Rebuild only when the tabs themselves change. Everything else (running, closed window,
-        // opening, badge) updates the tabs in place, so a hover or click in progress isn't lost.
-        let split = g.split.map { $0.left + "+" + $0.right } ?? ""
-        let key = (g.title ?? "") + "|" + g.members.joined(separator: ",") + "|" + split
-            + "|" + g.placement.rawValue
+        // Keep surviving views in place even when a tab closes. Hover state and a click in progress
+        // belong to the view, and the highlight has a frame to animate from.
+        let key = LayoutKey(title: g.title, tabs: g.tabs, left: g.split?.left, right: g.split?.right, placement: g.placement)
         let switcherChanged = updateSwitcher(g)
         if key != layoutKey {
+            let oldKey = layoutKey
             placement = g.placement
             layoutKey = key
-            rebuild(g)
+            reconcileViews(g, oldKey: oldKey)
             return
         }
         if switcherChanged { layoutTabs() }
-        for t in tabViews { if let bid = t.bid { t.apply(Self.state(of: bid, in: g)) } }
-        if g.activeBid != activeBid || g.isSplitShowing != pairLive {
-            pairLive = g.isSplitShowing
-            setActive(g.activeBid, animated: true)
+        // Same key, so the tab views are the group's tabs, in order.
+        for (i, view) in tabViews.enumerated() { view.apply(Self.state(at: i, in: g)) }
+        let splitShowing = g.isSplitShowing
+        if g.activeTab?.id != activeTab || splitShowing != pairLive {
+            pairLive = splitShowing
+            setActive(g.activeTab?.id, animated: true)
         }
     }
 
     /// Rebuilds the switcher's buttons when the groups (or their names or icons) change. Returns true then.
     private func updateSwitcher(_ g: TabGroup) -> Bool {
-        let all = Huddle.shared.groups
-        let key = all.count < 2 ? "" : all.map { "\($0.id)|\($0.name)|\($0.symbol ?? "")" }.joined(separator: ",")
-        guard key != switcherKey else { return false }
-        switcherKey = key
+        let nonempty = Huddle.shared.nonemptyGroups
+        let all = nonempty.count >= 2 ? nonempty : []
+        guard all.count != switcherItems.count || !zip(all, switcherItems).allSatisfy({ group, item in
+            group.id == item.id && group.symbol == item.symbol && group.name == item.name
+        }) else { return false }
+        switcherItems = all.map { SwitcherItem(id: $0.id, name: $0.name, symbol: $0.symbol) }
         switchButtons.forEach { $0.removeFromSuperview() }
-        switchButtons = key.isEmpty ? [] : all.map { other in
+        switchButtons = zip(all, switcherItems).map { other, item in
             let b = GroupSwitchButton(group: other)
             b.selected = other === g
-            b.toolTip = other === g ? "\(other.name) (this group)" : "Go to \(other.name)  ⌘⇧J / ⌘⇧K"
+            b.toolTip = other === g ? "\(item.name) (this group)" : "Go to \(item.name)  ⌘⇧J / ⌘⇧K"
             if other !== g { b.onClick = { [weak other] in if let other { Huddle.shared.goTo(other) } } }
             b.menuProvider = { [weak other] in other.map { Huddle.shared.groupIconMenu($0) } ?? NSMenu() }
             container.addSubview(b)
@@ -246,84 +259,108 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         return true
     }
 
-    private static func state(of bid: String, in g: TabGroup) -> TabView.State {
+    private static func state(at i: Int, in g: TabGroup) -> TabView.State {
+        let t = g.tabs[i], position = g.appPositions[i]
+        let bid = t.bid
         let running = Apps.running(bid) != nil
-        let windowless = running && g.windowless.contains(bid)
+        let waiting = t.wid == nil
         let name = Apps.name(bid)
-        let opening = g.opening == bid
+        let opening = g.opening == t
         let tip = opening ? "Opening \(name)…"
             : !running ? "\(name) isn't open. Click to open it."
-            : windowless ? "\(name) has no open window. Click to reopen it." : nil
-        let subtitle = g.placement.isSide && running && !windowless ? g.titles[bid] : nil
-        return TabView.State(title: name, subtitle: subtitle, dimmed: !running || windowless, opening: opening, badge: DockBadges.current[bid],
-                             tooltip: tip, canQuit: running, canCloseWindow: running && !windowless)
+            : waiting ? "Waiting for a \(name) window." : "\(name) — \(t.shownTitle ?? "Untitled Window")"
+        let subtitle = g.placement.isSide && running && !waiting ? t.shownTitle : nil
+        return TabView.State(title: g.tabLabel(at: i, appName: name), subtitle: subtitle, dimmed: waiting, opening: opening,
+                             badge: position.showsUnreadBadge ? DockBadges.current[bid] : nil,
+                             iconNumber: position.iconNumber, tooltip: tip, canCloseWindow: running && !waiting)
     }
 
-    private func rebuild(_ g: TabGroup) {
-        tabViews.forEach { $0.removeFromSuperview() }
-        nameView?.removeFromSuperview()
-        plusView?.removeFromSuperview()
-        tabViews = []
-        nameView = nil
-        pair = g.split.map { [$0.left, $0.right] } ?? []
+    private func reconcileViews(_ g: TabGroup, oldKey: LayoutKey?) {
+        let changedOrientation = oldKey.map { $0.placement.isSide != vertical } ?? false
+        if changedOrientation {
+            tabViews.forEach { $0.removeFromSuperview() }
+            tabViews.removeAll()
+            nameView?.removeFromSuperview()
+            nameView = nil
+            plusView?.removeFromSuperview()
+            plusView = nil
+        }
+        pair = g.split.map { [$0.left.id, $0.right.id] } ?? []
 
         if let title = g.title {
-            let n = TabView(kind: .name, vertical: vertical, state: .init(title: title, tooltip: "Click to rename this group"))
-            n.onClick = { [weak g] in if let g { Huddle.shared.rename(g) } }
-            n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.active) } ?? NSMenu() }
-            container.addSubview(n)
-            nameView = n
+            let state = TabView.State(title: title, tooltip: "Click to rename this group")
+            if let nameView {
+                nameView.apply(state)
+            } else {
+                let n = TabView(kind: .name, vertical: vertical, state: state)
+                n.onClick = { [weak g] in if let g { Huddle.shared.rename(g) } }
+                n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.active) } ?? NSMenu() }
+                container.addSubview(n)
+                nameView = n
+            }
+        } else {
+            nameView?.removeFromSuperview()
+            nameView = nil
         }
-        for bid in g.members {
-            let t = TabView(kind: .app, bid: bid, icon: Apps.icon(bid), vertical: vertical, state: Self.state(of: bid, in: g))
+        var remaining = Dictionary(uniqueKeysWithValues: tabViews.compactMap { view in view.tabID.map { ($0, view) } })
+        tabViews = g.tabs.enumerated().map { i, tab in
+            let state = Self.state(at: i, in: g)
+            if let view = remaining.removeValue(forKey: tab.id) {
+                view.apply(state)
+                return view
+            }
+            let t = TabView(kind: .tab, tabID: tab.id, icon: Apps.icon(tab.bid), vertical: vertical, state: state)
             t.onClick = { [weak g] in
-                guard let g, let i = g.members.firstIndex(of: bid) else { return }
+                guard let g, let i = g.tabs.firstIndex(of: tab) else { return }
                 Huddle.shared.switchTo(g, i, activate: true)
             }
-            t.onOptionClick = { [weak g] in if let g { Huddle.shared.optionClick(bid, in: g) } }
-            t.onRemove = { [weak g] in if let g { Huddle.shared.remove(bid, from: g) } }
-            t.onQuit = { [weak g] in if let g { Huddle.shared.quit(bid, in: g) } }
-            t.onCloseWindow = { [weak g] in if let g { Huddle.shared.closeWindow(bid, in: g) } }
+            t.onOptionClick = { [weak g] in if let g { Huddle.shared.optionClick(tab, in: g) } }
+            t.onRemove = { [weak g] in if let g { Huddle.shared.remove(tab, from: g) } }
+            t.onCloseWindow = { [weak g] in if let g { Huddle.shared.closeWindow(tab, in: g) } }
             t.menuProvider = { [weak g] in
-                guard let g, let i = g.members.firstIndex(of: bid) else { return NSMenu() }
+                guard let g, let i = g.tabs.firstIndex(of: tab) else { return NSMenu() }
                 return Huddle.shared.tabMenu(g, i)
             }
             t.onDragBegan = { [weak self] in self?.dragBegan($0, $1) }
             t.onDragMoved = { [weak self] in self?.dragMoved($0, $1) }
             t.onDragEnded = { [weak self] in self?.dragEnded($0, $1) }
             container.addSubview(t)
-            tabViews.append(t)
+            return t
         }
+        remaining.values.forEach { $0.removeFromSuperview() }
+        if plusView == nil { addPlus(for: g) }
+        pairLive = g.isSplitShowing
+        layoutTabs(updateHighlight: false)
+        setActive(g.activeTab?.id, animated: oldKey != nil && !changedOrientation)
+    }
+
+    private func addPlus(for g: TabGroup) {
         let plus = vertical
-            ? TabView(kind: .add, icon: Self.plusSymbol, vertical: true, state: .init(title: "Add App", tooltip: "Add an app to this group"))
-            : TabView(kind: .add, state: .init(title: "+", tooltip: "Add an app to this group"))
+            ? TabView(kind: .add, icon: Self.plusSymbol, vertical: true, state: .init(title: "Add Window", tooltip: "Add a window to this group"))
+            : TabView(kind: .add, state: .init(title: "+", tooltip: "Add a window to this group"))
         plus.onClick = { [weak g, weak plus] in
             guard let g, let plus, let window = plus.window else { return }
-            // Pop up at a screen point rather than in the bar's window: a menu tied to the bar's window
-            // raises the bar above the app window while it opens (a flicker under the tabs).
-            let p = window.convertPoint(toScreen: plus.convert(NSPoint(x: 0, y: plus.vertical ? -2 : 0), to: nil))
-            Huddle.shared.addMenu(g).popUp(positioning: nil, at: p, in: nil)
+            let x = plus.vertical ? plus.bounds.midX : plus.bounds.minX
+            let p = window.convertPoint(toScreen: plus.convert(NSPoint(x: x, y: plus.vertical ? -2 : 0), to: nil))
+            popUpBarMenu(Huddle.shared.addMenu(g), at: p)
         }
         container.addSubview(plus)
         plusView = plus
-        pairLive = g.isSplitShowing
-        layoutTabs()
-        setActive(g.activeBid, animated: false)
     }
 
-    private func setActive(_ bid: String?, animated: Bool) {
-        activeBid = bid
+    private func setActive(_ id: UUID?, animated: Bool) {
+        activeTab = id
         let pairShowing = pairLive
         for t in tabViews {
-            t.active = t.bid == bid
-            t.shown = pairShowing && t.bid != bid && t.bid.map(pair.contains) == true
+            t.active = t.tabID == id
+            t.shown = pairShowing && t.tabID != id && t.tabID.map(pair.contains) == true
         }
         placeHighlight(animated: animated)
     }
 
     /// The frame spanning a split's two tabs (they're always next to each other).
     private func pairRect() -> NSRect? {
-        let idx = tabViews.indices.filter { tabViews[$0].bid.map(pair.contains) == true }
+        let idx = tabViews.indices.filter { tabViews[$0].tabID.map(pair.contains) == true }
         guard idx.count == 2 else { return nil }
         return slotFrame(idx[0]).union(slotFrame(idx[1]))
     }
@@ -346,7 +383,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         } else {
             pairOutline.isHidden = true
         }
-        guard let i = tabViews.firstIndex(where: { $0.bid == activeBid }) else { highlight.isHidden = true; return }
+        guard let i = tabViews.firstIndex(where: { $0.tabID == activeTab }) else { highlight.isHidden = true; return }
         let target = fill(pairShowing ? (joined ?? slotFrame(i)) : slotFrame(i))
         let wasHidden = highlight.isHidden || highlight.frame.isEmpty
         highlight.isHidden = false
@@ -363,7 +400,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         }
     }
 
-    private static let plusSymbol = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add App")?
+    private static let plusSymbol = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Window")?
         .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
 
     private func slotFrame(_ i: Int) -> NSRect {
@@ -374,11 +411,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         return NSRect(x: tabsStartX + CGFloat(i) * (tabW + gap), y: container.bounds.height - barHeight + 3, width: tabW, height: h)
     }
 
-    private func layoutTabs() {
+    private func layoutTabs(updateHighlight: Bool = true) {
         container.frame = background.bounds
         if !vertical { sizeButtons.forEach { $0.isHidden = true }; sizeDivider.isHidden = true }
         if vertical { layoutVertical() } else { layoutHorizontal() }
-        if draggingTab == nil { placeHighlight(animated: false) }
+        if updateHighlight, draggingTab == nil { placeHighlight(animated: false) }
         if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
     }
 
@@ -449,7 +486,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         return NSRect(x: placement == .right ? b.width - w : 0, y: 0, width: w, height: b.height)
     }
 
-    /// Sidebar: the group's name (if it has one), then a row per tab, then "Add App".
+    /// Sidebar: the group's name (if it has one), then a row per tab, then "Add Window".
     private func layoutVertical() {
         let a = sideArea()
         let iconOnly = a.width < sidebarMinNamed
@@ -470,7 +507,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             }
         }
         let n = CGFloat(tabViews.count)
-        // "Add App" is as tall as an app row, so its hover fill is the same squarish shape.
+        // "Add Window" is as tall as an app row, so its hover fill is the same squarish shape.
         var addH: CGFloat = 40
         var h: CGFloat = 40
         // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
@@ -652,21 +689,21 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 for o in tabViews where o !== t {
                     if slot == dragTo { slot += 1 }
                     o.animator().frame = slotFrame(slot)
-                    if o.bid == activeBid { highlight.animator().frame = fill(slotFrame(slot)) }
+                    if o.tabID == activeTab { highlight.animator().frame = fill(slotFrame(slot)) }
                     slot += 1
                 }
             }
         }
-        if t.bid == activeBid { highlight.frame = fill(t.frame) }
+        if t.tabID == activeTab { highlight.frame = fill(t.frame) }
     }
 
     private func dragEnded(_ t: TabView, _ p: NSPoint) {
         dragMoved(t, p)
         draggingTab = nil
         t.alphaValue = 1
-        guard let g = group, let bid = t.bid else { return }
+        guard let g = group, let id = t.tabID, let tab = g.tab(id) else { return }
         if dragOff {
-            Huddle.shared.remove(bid, from: g)
+            Huddle.shared.remove(tab, from: g)
         } else if dragTo != dragFrom {
             Huddle.shared.moveTab(g, from: dragFrom, to: dragTo)
         } else {
@@ -742,6 +779,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// reaches `windowCorner` over it to fill its rounded corners; in Auto-Hide (or with no room above) it
     /// floats as a pill over the window's top edge. A sidebar sits beside the window, as tall as it, or
     /// floats over its edge (Auto-Hide, or a split showing).
+    /// Where the bar sits at rest, in AX coordinates. Hover-expanded, the sidebar floats over its own
+    /// window by design, so whether another window covers it is judged on the strip: judged on the expanded
+    /// panel, a window opening over the group (one that isn't a tab yet) closed the expansion at once.
+    var restingAXFrame: CGRect {
+        guard expanding, let w = lastWindowFrame, let g = group else { return Screens.flip(frame) }
+        return BarFrame.compute(window: w, placement: placement, sideWidth: sideWidth, shownWidth: sideWidth,
+                                expanding: false, floats: g.autoHides, autoHide: Prefs.autoHide, visibleTop: nil).panel
+    }
+
     func position(for windowFrame: CGRect, _ g: TabGroup) {
         let widthChanged = sideWidth != g.sidebarWidth
         placement = g.placement
@@ -793,7 +839,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         }
         x.onPinButtons = { [weak self] on in self?.tabViews.forEach { $0.buttonsPinned = on } }
         // Titles are only read every 10 s while the strip shows none; get them fresh as it expands.
-        x.onOpen = { [weak self] in if let g = self?.group { Huddle.shared.updateTitles(g, g.members) } }
         return x
     }
 
@@ -1013,5 +1058,5 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         if isVisible { orderOut(nil) }
         space = nil
     }
-    func invalidate() { layoutKey = "" }
+    func invalidate() { layoutKey = nil }
 }

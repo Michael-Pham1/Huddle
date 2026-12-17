@@ -89,8 +89,8 @@ final class GroupSwitchButton: NSView {
     }
     override func rightMouseDown(with event: NSEvent) {
         NSApp.preventWindowOrdering()
-        // At a screen point, not tied to the bar's window (see the + button in TabBar.rebuild).
-        if let m = menuProvider?() { m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil) }
+        let point = NSEvent.mouseLocation
+        if let m = menuProvider?() { popUpBarMenu(m, at: point) }
     }
 
     override func draw(_ dirtyRect: NSRect) {

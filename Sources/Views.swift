@@ -17,6 +17,18 @@ final class SolidBackground: NSView {
 
 // MARK: - Menu helpers
 
+func popUpBarMenu(_ menu: NSMenu, at point: NSPoint) {
+    var anchor = point
+    if let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) {
+        // AppKit can offset detached menus by the adjacent display's width near a display seam.
+        let inset = screen.visibleFrame.insetBy(dx: 16, dy: 16)
+        anchor.x = min(max(anchor.x, inset.minX), inset.maxX)
+        anchor.y = min(max(anchor.y, inset.minY), inset.maxY)
+    }
+    // A menu attached to the panel raises it as the menu opens, causing a flicker.
+    menu.popUp(positioning: nil, at: anchor, in: nil)
+}
+
 final class ActionItem: NSMenuItem {
     private let handler: () -> Void
     init(_ title: String, image: NSImage? = nil, state: NSControl.StateValue = .off, _ handler: @escaping () -> Void) {
@@ -62,9 +74,10 @@ final class FillView: NSView {
     }
 }
 
-/// Red unread-count pill.
+/// A small pill over a tab icon.
 final class BadgeView: NSView {
-    var text = "" { didSet { needsDisplay = true } }
+    var text = "" { didSet { if text != oldValue { needsDisplay = true } } }
+    var fillColor: NSColor = .systemRed
     static let font = NSFont.systemFont(ofSize: 9, weight: .bold)
     var size: NSSize {
         if text.isEmpty { return NSSize(width: 8, height: 8) }
@@ -72,7 +85,7 @@ final class BadgeView: NSView {
         return NSSize(width: max(14, w + 8), height: 14)
     }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.systemRed.setFill()
+        fillColor.setFill()
         NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         guard !text.isEmpty else { return }
         let attrs: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: NSColor.white]

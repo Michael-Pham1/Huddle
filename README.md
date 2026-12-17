@@ -4,9 +4,8 @@
 
 <p align="center"><strong>Group windows from different apps into one tabbed window on macOS.</strong></p>
 
-Huddle is a small menu bar app. Put Mail, Calendar and Notes in a "Work" group, and they share one window with
-tabs: the active tab's app fills the frame and the others are hidden. Mission Control then shows one window per
-group instead of one per app, without adding more Spaces.
+Huddle is a small menu bar app. Put windows from Mail, Calendar and Notes in a "Work" group and switch between
+them in one shared frame. Huddle puts away inactive windows to declutter Mission Control without adding Spaces.
 
 <p align="center">
   <img src="assets/top-bar.png" alt="A Huddle group with its tabs in a bar above the window" width="720" />
@@ -28,10 +27,10 @@ group instead of one per app, without adding more Spaces.
 
 ## What it does
 
-- Groups any apps into one tabbed window. Switching tabs just shows one app and hides the others.
-- Tabs on top, or in a sidebar on the left or right: icons only, or names and window titles.
-- Split view: two tabs side by side, acting as one.
-- Unread badges copied from the Dock.
+- Every window gets its own tab, including multiple windows from the same app. New windows from a grouped app join automatically.
+- Put tabs on top or in a left or right sidebar. Tabs show window titles for apps with multiple tabs, and the icons-only sidebar numbers additional windows from the same app.
+- Split view pairs any two grouped windows, including windows from the same app.
+- Dock unread badges appear on each app's first tab in a group.
 - Several groups, with a switcher and an icon for each.
 - Liquid Glass bars (macOS 26), or a solid color of your choice.
 - Stays out of the way: mostly idle, reacting to macOS notifications instead of polling.
@@ -51,11 +50,11 @@ Requires macOS 14 or later on Apple silicon. To start it at login, use *Open at 
 
 | | |
 |---|---|
-| **New group** | Menu bar icon → *New Group…*, tick the apps, name it. |
-| **Add an app** | Drag its window onto a group's tabs, or click **+**. |
+| **New group** | Menu bar icon → *New Group…*, select open windows and name the group. |
+| **Add Window** | Drag a window onto the group's bar, or click **+**. The menu lists open windows under app headers, with grouped windows under `Move from <group>`. |
 | **Switch tabs** | Click a tab, or **⌘J** / **⌘K** (previous / next). |
 | **Switch groups** | Click a group's icon on the bar, or **⌘⇧J** / **⌘⇧K** from any app. |
-| **Tab buttons** | Rest the pointer on a tab: **⏻** quit, **×** close the window, **↗** remove from the group. |
+| **Tab buttons** | Rest the pointer on a tab. **×** closes its window and **↗** frees it from the group while keeping it open. Right-click a tab for `Quit <App>`. |
 | **Split view** | **⌥-click** a tab to show it next to the current one. |
 | **Reorder or remove** | Drag a tab along the bar, or off it to remove. |
 | **Sidebar** | Menu bar icon → *Tab Bar* → *Left* or *Right*. Drag the window's edge, or use the buttons at the bottom, to switch between icons and titles. |
@@ -67,14 +66,14 @@ Huddle only captures ⌘J / ⌘K while a grouped app is in front (they override 
 ## Privacy
 
 Huddle runs entirely on your Mac and makes no network connections. It uses Accessibility to find, move, show
-and hide windows, and reads window titles only to label sidebar tabs. Groups and settings are stored in
+and hide windows, and reads window titles for labels and session restore. Groups and settings are stored in
 `~/Library/Preferences/com.local.huddle.plist`.
 
 ## Known limits
 
-- Tabs are per app: all of an app's windows show and hide together.
+- When several windows from the same app share a group, inactive siblings stack behind the selected one and can also appear in Mission Control.
 - A split shows as two windows in Mission Control.
-- Switching to a tab whose window is on another Space moves that app's windows to the group's Space.
+- Switching tabs can move an app's windows to the group's Space when all its grouped windows belong to that group and it has no freed windows. Otherwise each window stays on its own Space.
 - Huddle uses a few private window-server calls (window IDs and Spaces), so a macOS update could break them.
 
 ## Build from source
@@ -83,7 +82,7 @@ Needs the Xcode command line tools.
 
 ```sh
 ./build.sh       # builds Huddle.app next to the source
-./test.sh        # runs the layout tests
+./test.sh        # runs the layout and window-tab tests
 ./release.sh     # builds dist/Huddle-<version>.dmg (add --publish to upload it as a GitHub release)
 ```
 

@@ -16,7 +16,6 @@ final class SplitCurtain {
     static let shared = SplitCurtain()
     static let duration: TimeInterval = 0.4
     private let panel: NSPanel
-    private var cards: [String: NSView] = [:]
     private var generation = 0
     private var animDone = false
     private var windowsReady = false
@@ -36,10 +35,10 @@ final class SplitCurtain {
         panel.contentView?.wantsLayer = true
     }
 
-    /// `before`/`after`: each app on screen and its window's frame (AX coordinates), before and after the
-    /// change. Apps in both move and resize; leaving ones slide out toward their side and fade; arriving
+    /// `before`/`after`: each tab on screen and its window's frame (AX coordinates), before and after the
+    /// change. Tabs in both move and resize; leaving ones slide out toward their side and fade; arriving
     /// ones slide in from their side (or fade in, if they fill the frame).
-    func play(before: [String: CGRect], after: [String: CGRect]) {
+    func play(before: [Tab: CGRect], after: [Tab: CGRect]) {
         stop()
         let all = Array(before.values) + Array(after.values)
         guard var union = all.first else { return }
@@ -53,7 +52,6 @@ final class SplitCurtain {
         panel.alphaValue = 1
         guard let root = panel.contentView else { return }
         root.subviews.forEach { $0.removeFromSuperview() }
-        cards = [:]
         // AX → the panel's own coordinates (y up).
         func local(_ r: CGRect) -> NSRect {
             NSRect(x: r.minX - union.minX, y: union.maxY - r.maxY, width: r.width, height: r.height)
@@ -76,18 +74,18 @@ final class SplitCurtain {
         root.addSubview(backdrop)
         var leaving: [(NSView, NSRect)] = [], moving: [(NSView, NSRect)] = [], arriving: [(NSView, NSRect)] = []
         // Leaving cards go underneath, arriving ones on top.
-        for (bid, r) in before where after[bid] == nil {
-            let c = Self.card(bid, frame: local(r))
+        for (t, r) in before where after[t] == nil {
+            let c = Self.card(t.bid, frame: local(r))
             root.addSubview(c)
             leaving.append((c, fills(r) ? local(r) : slid(r)))
         }
-        for (bid, r) in before where after[bid] != nil {
-            let c = Self.card(bid, frame: local(r))
+        for (t, r) in before where after[t] != nil {
+            let c = Self.card(t.bid, frame: local(r))
             root.addSubview(c)
-            moving.append((c, local(after[bid]!)))
+            moving.append((c, local(after[t]!)))
         }
-        for (bid, r) in after where before[bid] == nil {
-            let c = Self.card(bid, frame: fills(r) ? local(r).insetBy(dx: r.width * 0.02, dy: r.height * 0.02) : slid(r))
+        for (t, r) in after where before[t] == nil {
+            let c = Self.card(t.bid, frame: fills(r) ? local(r).insetBy(dx: r.width * 0.02, dy: r.height * 0.02) : slid(r))
             c.alphaValue = 0
             root.addSubview(c)
             arriving.append((c, local(r)))
@@ -146,7 +144,6 @@ final class SplitCurtain {
         playing = false
         panel.orderOut(nil)
         panel.contentView?.subviews.forEach { $0.removeFromSuperview() }
-        cards = [:]
     }
 
     private static func card(_ bid: String, frame: NSRect) -> NSView {
