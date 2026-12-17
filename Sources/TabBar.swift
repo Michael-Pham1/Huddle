@@ -76,6 +76,17 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// Sidebar: room above and below the switcher, with its line halfway.
     private let switcherPad: CGFloat = 17
     private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
+    /// Sidebar with names showing (wide, or expanded on hover): what the two button rows at the bottom are.
+    private let groupsHeader = TabBar.footerHeader("Groups")
+    private let sizeHeader = TabBar.footerHeader("Tab Size")
+    private static let footerHeaderH: CGFloat = 15
+    private static func footerHeader(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 10, weight: .semibold)
+        l.textColor = .secondaryLabelColor
+        l.isHidden = true
+        return l
+    }
     private var lastWindowFrame: CGRect?
     /// The Space Huddle last put the panel on (nil once it's ordered out).
     var space: UInt64?
@@ -154,6 +165,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         sizeDivider.radius = 0.5
         sizeDivider.isHidden = true
         container.addSubview(sizeDivider)
+        container.addSubview(groupsHeader)
+        container.addSubview(sizeHeader)
         for b in sizeButtons {
             b.isHidden = true
             b.onClick = { [weak self] w in
@@ -484,7 +497,12 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     private func layoutTabs(updateHighlight: Bool = true) {
         container.frame = background.bounds
-        if !vertical { sizeButtons.forEach { $0.isHidden = true }; sizeDivider.isHidden = true }
+        if !vertical {
+            sizeButtons.forEach { $0.isHidden = true }
+            sizeDivider.isHidden = true
+            groupsHeader.isHidden = true
+            sizeHeader.isHidden = true
+        }
         if vertical { layoutVertical() } else { layoutHorizontal() }
         if updateHighlight, draggingTab == nil { placeHighlight(animated: false) }
         if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
@@ -593,10 +611,13 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let bs: CGFloat = 28, bGap: CGFloat = 2
         let stacked = iconOnly || expanding
         let nb = CGFloat(sizeButtons.count)
-        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs
+        // Side by side, each row of buttons has a small header over it ("Groups", "Tab Size"). The stacked
+        // height reserved while expanded already has room for them.
+        let hh = Self.footerHeaderH
+        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs + hh
         // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
         let ns = CGFloat(switchButtons.count)
-        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs) + 2 * switcherPad
+        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs + hh) + 2 * switcherPad
         let footer = sizeH + 8 + switcherH
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
         let avail = y - 8 - addH - gap - footer
@@ -646,11 +667,16 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
                 : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
         }
+        // Headers over the rows of buttons, lined up with the dividers. None in the icons-only strip.
+        let headerX = (rowX + 6).rounded(), headerW = max(0, rowW - 12)
+        sizeHeader.isHidden = vertical
+        groupsHeader.isHidden = vertical || switchButtons.isEmpty
+        if !vertical { sizeHeader.frame = NSRect(x: headerX, y: a.minY + 8 + bs + 1, width: headerW, height: hh - 2) }
         // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
         // between them.
         sizeDivider.isHidden = switchButtons.isEmpty
         if !switchButtons.isEmpty {
-            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs)
+            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs + hh)
             let base = sizeTop + switcherPad
             let m = CGFloat(switchButtons.count)
             // A row that doesn't fit gets smaller buttons.
@@ -661,7 +687,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                     ? NSRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
                     : NSRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
             }
-            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb
+            if !vertical { groupsHeader.frame = NSRect(x: headerX, y: base + sb + 1, width: headerW, height: hh - 2) }
+            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb + hh
             let lw = vertical ? sb - 8 : max(0, rowW - 12)
             let lx = (rowX + (rowW - lw) / 2).rounded()
             let mid = (switcherPad / 2).rounded(.down)
