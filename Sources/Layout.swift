@@ -170,6 +170,45 @@ enum Geometry {
         let otherEdge = left ? abs(l.maxX - s.maxX) : abs(l.minX - s.minX)
         return edgeMoved && otherEdge < 1 && abs(l.minY - s.minY) < 1 && abs(l.maxY - s.maxY) < 1
     }
+
+    /// The split's swap/unsplit pill, on the seam between the pair's two tabs (Cocoa coordinates, y up).
+    /// Top bar: centred on the gap between the tabs, hanging half below the bar's bottom edge (`barBottom`),
+    /// so it covers no icon or hover button. Sidebar: on the line between the two rows, centred on the rows'
+    /// hover-button column (`buttonColumnX`). Kept inside `bounds` (a bar floating over its window has no
+    /// room below it).
+    static func seamPill(_ a: CGRect, _ b: CGRect, vertical: Bool, buttonColumnX: CGFloat, barBottom: CGFloat,
+                         size: CGSize, in bounds: CGRect) -> CGRect {
+        var r: CGRect
+        if vertical {
+            let upper = a.midY > b.midY ? a : b, lower = upper == a ? b : a
+            r = CGRect(x: buttonColumnX - size.width / 2, y: (upper.minY + lower.maxY) / 2 - size.height / 2,
+                       width: size.width, height: size.height)
+        } else {
+            let left = a.midX < b.midX ? a : b, right = left == a ? b : a
+            r = CGRect(x: (left.maxX + right.minX) / 2 - size.width / 2, y: barBottom - size.height / 2,
+                       width: size.width, height: size.height)
+        }
+        r.origin.x = min(max(r.minX, bounds.minX), bounds.maxX - r.width)
+        r.origin.y = min(max(r.minY, bounds.minY), bounds.maxY - r.height)
+        return CGRect(x: r.minX.rounded(), y: r.minY.rounded(), width: r.width, height: r.height)
+    }
+
+    /// The "can't fit" notice (Cocoa screen coordinates, y up), kept within `screen`. Top bar: under the tab
+    /// it's about, clear of the pill that hangs below the bar. Sidebar: level with the row, but centred over
+    /// the window (`window`), so it doesn't touch a sidebar that's expanded on hover.
+    static func noticeFrame(anchor: CGRect, size: CGSize, placement: TabPlacement, window: CGRect?, screen: CGRect) -> CGRect {
+        var r = CGRect(origin: .zero, size: size)
+        if placement == .top {
+            r.origin = CGPoint(x: anchor.midX - size.width / 2, y: anchor.minY - 16 - size.height)
+        } else {
+            let gap: CGFloat = 24
+            let fallback = placement == .left ? anchor.maxX + gap : anchor.minX - gap - size.width
+            r.origin = CGPoint(x: window.map { $0.midX - size.width / 2 } ?? fallback, y: anchor.midY - size.height / 2)
+        }
+        r.origin.x = max(screen.minX, min(r.minX, screen.maxX - r.width))
+        r.origin.y = max(screen.minY, min(r.minY, screen.maxY - r.height))
+        return CGRect(x: r.minX.rounded(), y: r.minY.rounded(), width: r.width, height: r.height)
+    }
 }
 
 /// Where a tab bar's panel goes for its window, and where its glass sits inside the panel.

@@ -63,4 +63,9 @@ enum Timing {
     static let revealLinger: TimeInterval = 0.6
     /// Dragging another app's window shows hidden bars as drop targets for this long.
     static let dropTargetReveal: TimeInterval = 0.4
+
+    // Split view
+    /// The "don't fit side by side" notice stays up this long after it appears (owner: about 2.5 s), then fades.
+    static let splitNoticeHold: TimeInterval = 2.5
+    static let splitNoticeFade: TimeInterval = 0.15
 }

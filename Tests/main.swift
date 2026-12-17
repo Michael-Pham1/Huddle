@@ -405,5 +405,49 @@ do {
           grace.expired(at: 637, locked: false), "only unlocked time can reach the drop deadline")
 }
 
+// MARK: Geometry.seamPill / noticeFrame (split controls)
+
+do {
+    let pill = CGSize(width: 40, height: 18)
+    // Top bar (container coordinates, y up): tabs 160 wide, 2 pt apart, 3 pt above the bar's bottom at y 16.
+    let bounds = CGRect(x: 0, y: 0, width: 900, height: 66)
+    let l = CGRect(x: 100, y: 19, width: 160, height: 30), r = CGRect(x: 262, y: 19, width: 160, height: 30)
+    let top = Geometry.seamPill(l, r, vertical: false, buttonColumnX: 0, barBottom: 16, size: pill, in: bounds)
+    same(top, CGRect(x: 241, y: 7, width: 40, height: 18), "top pill: centred on the seam, half below the bar")
+    same(Geometry.seamPill(r, l, vertical: false, buttonColumnX: 0, barBottom: 16, size: pill, in: bounds), top,
+         "top pill: either order of the pair")
+    check(top.maxY <= l.minY + 7, "top pill stays under the tabs' hover buttons (7 pt up from a tab's bottom)")
+    // Floating (Auto-Hide) bar: no room below, so it stays inside the panel.
+    let floating = Geometry.seamPill(l.offsetBy(dx: 0, dy: -16), r.offsetBy(dx: 0, dy: -16), vertical: false,
+                                     buttonColumnX: 0, barBottom: 0, size: pill, in: CGRect(x: 0, y: 0, width: 900, height: 40))
+    check(floating.minY >= 0, "floating top bar: the pill stays inside the panel: \(floating)")
+    // Sidebar rows 40 tall, 2 pt apart (y up: the first row is higher).
+    let upper = CGRect(x: 6, y: 300, width: 146, height: 40), lower = CGRect(x: 6, y: 258, width: 146, height: 40)
+    let side = Geometry.seamPill(lower, upper, vertical: true, buttonColumnX: 130, barBottom: 0, size: pill,
+                                 in: CGRect(x: 0, y: 0, width: 176, height: 900))
+    same(side, CGRect(x: 110, y: 290, width: 40, height: 18), "sidebar pill: on the line between the rows, in the button column")
+    check(side.maxY <= upper.minY + 12 && side.minY >= lower.maxY - 12, "sidebar pill leaves the rows' centred buttons clear")
+    check(side.maxX <= upper.maxX, "sidebar pill stays inside the rows (off the window's resize edge)")
+
+    // The notice: under the tab (top), beside the row (sidebars), on screen.
+    let scr = CGRect(x: 0, y: 0, width: 1470, height: 923), size = CGSize(width: 260, height: 28)
+    let tab = CGRect(x: 600, y: 860, width: 160, height: 30)
+    same(Geometry.noticeFrame(anchor: tab, size: size, placement: .top, window: nil, screen: scr),
+         CGRect(x: 550, y: 816, width: 260, height: 28), "notice: under the tab, centred, clear of the pill")
+    let row = CGRect(x: 6, y: 500, width: 146, height: 40)
+    let win = CGRect(x: 58, y: 40, width: 1000, height: 800)
+    same(Geometry.noticeFrame(anchor: row, size: size, placement: .left, window: win, screen: scr),
+         CGRect(x: 428, y: 506, width: 260, height: 28), "notice: level with a left sidebar's row, centred over the window")
+    check(Geometry.noticeFrame(anchor: row, size: size, placement: .left, window: win, screen: scr).minX >= 6 + 202 + 20,
+          "notice clears a hover-expanded strip (202 pt)")
+    same(Geometry.noticeFrame(anchor: row, size: size, placement: .left, window: nil, screen: scr),
+         CGRect(x: 176, y: 506, width: 260, height: 28), "notice: no window known, well clear of the row")
+    let rrow = CGRect(x: 1318, y: 500, width: 146, height: 40)
+    same(Geometry.noticeFrame(anchor: rrow, size: size, placement: .right, window: CGRect(x: 312, y: 40, width: 1000, height: 800), screen: scr),
+         CGRect(x: 682, y: 506, width: 260, height: 28), "notice: level with a right sidebar's row, centred over the window")
+    let edge = Geometry.noticeFrame(anchor: CGRect(x: 1400, y: 2, width: 60, height: 20), size: size, placement: .top, window: nil, screen: scr)
+    check(scr.contains(edge), "notice stays on screen: \(edge)")
+}
+
 print(failures == 0 ? "All \(checks) checks passed." : "\(failures) of \(checks) checks failed.")
 exit(failures == 0 ? 0 : 1)

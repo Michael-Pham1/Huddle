@@ -55,7 +55,7 @@ Requires macOS 14 or later on Apple silicon. To start it at login, use *Open at 
 | **Switch tabs** | Click a tab, or **⌘J** / **⌘K** (previous / next). |
 | **Switch groups** | Click a group's icon on the bar, or **⌘⇧J** / **⌘⇧K** from any app. |
 | **Tab buttons** | Rest the pointer on a tab. **×** closes its window and **↗** frees it from the group while keeping it open. Right-click a tab for `Quit <App>`. |
-| **Split view** | **⌥-click** a tab to show it next to the current one. |
+| **Split view** | **⌥-click** a tab to show it next to the current one. Rest the pointer on either tab of the pair for **⇄** (swap sides) and **unsplit**. If two windows are too wide to fit side by side, the tab shakes and a short note says so. |
 | **Reorder or remove** | Drag a tab along the bar, or off it to remove. |
 | **Sidebar** | Menu bar icon → *Tab Bar* → *Left* or *Right*. Drag the window's edge, or use the buttons at the bottom, to switch between icons and titles. |
 | **Rename, edit, icon** | Click the group's name to rename it. Right-click a tab for *Edit Group…*, *Group Icon*, *Ungroup All*. |
