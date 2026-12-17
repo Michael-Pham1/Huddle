@@ -44,7 +44,10 @@ extension Huddle {
               app.processIdentifier == watch.pid else { return }
         switch note {
         case kAXApplicationShownNotification:
-            applicationShown(watch.bid)
+            if isAwaitingShow(of: watch.bid) { applicationShown(watch.bid) } else {
+                followShownApp(app, watch: watch)
+                refreshAll()
+            }
         case kAXWindowCreatedNotification:
             queueNewWindow(element, watch: watch)
         case kAXTitleChangedNotification where restoreTitleChanged(element, watch: watch, app: app):

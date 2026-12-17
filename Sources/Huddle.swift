@@ -244,8 +244,14 @@ final class Huddle: NSObject, NSMenuDelegate {
             // Where the tabs are (the panel, which also reaches over the window's corners), against the
             // windows in front of the group's own. Exclude its stacked and arriving tabs by window ID.
             // Until the switch puts away the old window it can still cover the new window's bar edge.
-            let inFront = stack[..<depth].lazy.filter { self.tab(for: $0.id)?.group !== g }.map(\.frame)
-            let covered = Geometry.isCovered(g.bar.restingAXFrame, by: inFront)
+            // A window of one of the group's apps that no group has and that isn't freed (one just opening,
+            // before it's a tab) doesn't count either: it closed a hover-expanded sidebar as it appeared.
+            let pids = Set(g.bids.compactMap { Apps.running($0)?.processIdentifier })
+            let inFront = stack[..<depth].lazy.filter { w in
+                guard let owner = self.tab(for: w.id)?.group else { return self.freed[w.id] != nil || !pids.contains(w.pid) }
+                return owner !== g
+            }.map(\.frame)
+            let covered = Geometry.isCovered(Screens.flip(g.bar.frame), by: inFront)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }
@@ -517,7 +523,19 @@ final class Huddle: NSObject, NSMenuDelegate {
             if appWatches[bid]?.observesShown != true { applicationShown(bid) }
             return
         }
+        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+           let bid = app.bundleIdentifier, let watch = appWatches[bid], watch.observesShown != true {
+            followShownApp(app, watch: watch)
+        }
         refreshAll()
+    }
+
+    /// An app that something else unhid and activated (a notification click, the Dock): its activation
+    /// arrived while it was still hidden, when its focused window can't be followed, and unhiding doesn't
+    /// change its focused window, so no focus event comes either. Follow it once it's shown.
+    func followShownApp(_ app: NSRunningApplication, watch: AppWatch) {
+        guard trusted, app.isActive, !app.isHidden else { return }
+        appFocusChanged(app, watch: watch, activated: true)
     }
 
     /// ⌘H on a side of the split that's showing hides the other side too: the pair hides as a unit.

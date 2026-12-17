@@ -179,3 +179,95 @@ final class BarContent: NSView {
     override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
     override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
 }
+
+/// The split's two buttons, swap sides and unsplit, in one small pill on the seam between the pair's tabs
+/// (see TabBar.updatePill). Drawn like the tabs' × and ↗; its background follows Tab Background.
+final class SeamPill: NSView {
+    static let size = NSSize(width: 36, height: 18)   // 1 pt around the buttons: stays inside the pair's outline
+    var onSwap: (() -> Void)?
+    var onUnsplit: (() -> Void)?
+    /// The pointer left the pill: the bar decides whether it stays up.
+    var onExit: (() -> Void)?
+    /// In a sidebar the rows are stacked, so swap points up and down.
+    var vertical = false { didSet { if vertical != oldValue { face.needsDisplay = true } } }
+    private var hovered: Int? { didSet { if hovered != oldValue { face.needsDisplay = true } } }
+    private var background: NSView?
+    private let face = Face()
+
+    private static let unsplitImage = NSImage(systemSymbolName: "rectangle.split.2x1.slash", accessibilityDescription: "Unsplit")
+        ?? NSImage(systemSymbolName: "rectangle", accessibilityDescription: "Unsplit")
+    private static let swapImages = (h: NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "Swap Sides"),
+                                     v: NSImage(systemSymbolName: "arrow.up.arrow.down", accessibilityDescription: "Swap Sides"))
+
+    init() {
+        super.init(frame: NSRect(origin: .zero, size: Self.size))
+        face.pill = self
+        face.frame = bounds
+        applyBackground()
+        addToolTip(buttonRect(0), owner: "Swap Sides" as NSString, userData: nil)
+        addToolTip(buttonRect(1), owner: "Unsplit" as NSString, userData: nil)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Glass or the bar's solid color, like the bar (Prefs.background).
+    func applyBackground() {
+        background?.removeFromSuperview()
+        let b = TabBar.makeBackground(face, radius: Self.size.height / 2)
+        b.frame = bounds
+        addSubview(b)
+        background = b
+    }
+
+    private func buttonRect(_ i: Int) -> NSRect { NSRect(x: 1 + CGFloat(i) * 18, y: 1, width: 16, height: 16) }
+    private func button(at windowPoint: NSPoint) -> Int? {
+        let p = convert(windowPoint, from: nil)
+        return (0..<2).first { buttonRect($0).insetBy(dx: -1, dy: -1).contains(p) }
+    }
+
+    final class Face: NSView {
+        weak var pill: SeamPill?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            guard let pill else { return }
+            NSColor.labelColor.withAlphaComponent(0.18).setStroke()
+            let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2 - 0.5, yRadius: bounds.height / 2 - 0.5)
+            edge.lineWidth = 1
+            edge.stroke()
+            let images = [pill.vertical ? SeamPill.swapImages.v : SeamPill.swapImages.h, SeamPill.unsplitImage]
+            for (i, symbol) in images.enumerated() {
+                guard let symbol else { continue }
+                let r = pill.buttonRect(i)
+                let over = pill.hovered == i
+                if over {
+                    NSColor.labelColor.withAlphaComponent(0.15).setFill()
+                    NSBezierPath(ovalIn: r).fill()
+                }
+                let color: NSColor = over ? .labelColor : .secondaryLabelColor
+                let img = symbol.withSymbolConfiguration(TabView.symbolSize.applying(.init(paletteColors: [color]))) ?? symbol
+                let s = img.size
+                img.draw(in: NSRect(x: r.midX - s.width / 2, y: r.midY - s.height / 2, width: s.width, height: s.height))
+            }
+        }
+    }
+
+    // Like every view on the bar, a click mustn't bring the bar in front of the app window (see BarContent).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { !isHidden && frame.contains(point) ? self : nil }
+    override func mouseMoved(with event: NSEvent) { hovered = button(at: event.locationInWindow) }
+    override func mouseEntered(with event: NSEvent) { hovered = button(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) { hovered = nil; onExit?() }
+    override func mouseDown(with event: NSEvent) {
+        NSApp.preventWindowOrdering()
+        guard let window, let start = button(at: event.locationInWindow) else { return }
+        var last = event.locationInWindow
+        while let e = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            last = e.locationInWindow
+            if e.type == .leftMouseUp { break }
+        }
+        guard button(at: last) == start else { return }
+        if start == 0 { onSwap?() } else { onUnsplit?() }
+    }
+    override func rightMouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
+}

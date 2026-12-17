@@ -27,6 +27,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private let container: BarContent
     private let highlight = FillView()
     private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
+    private let pill = SeamPill()            // the split's swap and unsplit buttons, on the seam (see updatePill)
     private var nameView: TabView?
     private var tabViews: [TabView] = []
     private var plusView: TabView?
@@ -75,11 +76,35 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// Sidebar: room above and below the switcher, with its line halfway.
     private let switcherPad: CGFloat = 17
     private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
+    /// Sidebar with names showing (wide, or expanded on hover): what the two button rows at the bottom are.
+    private let groupsHeader = TabBar.footerHeader("Groups")
+    private let sizeHeader = TabBar.footerHeader("Tab Size")
+    private static let footerHeaderH: CGFloat = 15
+    private static func footerHeader(_ text: String) -> NSTextField {
+        let l = NSTextField(labelWithString: text)
+        l.font = .systemFont(ofSize: 10, weight: .semibold)
+        l.textColor = .secondaryLabelColor
+        l.isHidden = true
+        return l
+    }
     private var lastWindowFrame: CGRect?
     /// The Space Huddle last put the panel on (nil once it's ordered out).
     var space: UInt64?
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
     private var shownWidth: CGFloat { expanding ? max(sideWidth, expander.width) : sideWidth }
+
+    /// Glass or the solid color (Prefs.background) holding `content`, for the split's seam pill and notice.
+    static func makeBackground(_ content: NSView, radius: CGFloat) -> NSView {
+        guard Prefs.background == .color else { return makeGlass(content, radius: radius) }
+        // Sized to the content before it goes in, so the autoresizing that follows keeps the two the same size.
+        let solid = SolidBackground(frame: NSRect(origin: .zero, size: content.frame.size))
+        content.frame.origin = .zero
+        solid.layer?.backgroundColor = (NSColor(hex: Prefs.backgroundHex) ?? NSColor(white: 0.12, alpha: 1)).cgColor
+        solid.layer?.cornerRadius = radius
+        content.autoresizingMask = [.width, .height]
+        solid.addSubview(content)
+        return solid
+    }
 
     private static func makeGlass(_ container: NSView, radius: CGFloat) -> NSView {
         if #available(macOS 26.0, *) {
@@ -140,6 +165,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         sizeDivider.radius = 0.5
         sizeDivider.isHidden = true
         container.addSubview(sizeDivider)
+        container.addSubview(groupsHeader)
+        container.addSubview(sizeHeader)
         for b in sizeButtons {
             b.isHidden = true
             b.onClick = { [weak self] w in
@@ -158,6 +185,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         pairOutline.isHidden = true
         container.addSubview(pairOutline)
         container.addSubview(highlight)
+        pill.isHidden = true
+        pill.onSwap = { [weak self] in if let g = self?.group { Huddle.shared.swapSides(g) } }
+        pill.onUnsplit = { [weak self] in if let g = self?.group { Huddle.shared.unsplit(g) } }
+        pill.onExit = { [weak self] in self?.updatePill() }
+        root.addSubview(pill)
         if Prefs.background != .glass { applyBackground() }
     }
     /// Only while the group's name is being edited in place (it needs the keyboard). The panel stays
@@ -208,6 +240,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         }
         background.layer?.backgroundColor = solid ? color.cgColor : nil
         appearance = solid ? NSAppearance(named: color.isDark ? .darkAqua : .aqua) : nil
+        pill.applyBackground()
         layoutTabs()
     }
 
@@ -324,6 +357,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             t.onDragBegan = { [weak self] in self?.dragBegan($0, $1) }
             t.onDragMoved = { [weak self] in self?.dragMoved($0, $1) }
             t.onDragEnded = { [weak self] in self?.dragEnded($0, $1) }
+            t.onHoverChange = { [weak self] in self?.updatePill() }
             container.addSubview(t)
             return t
         }
@@ -400,6 +434,56 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         }
     }
 
+    // MARK: Split controls
+
+    /// The seam pill shows while either tab of the split shows its hover buttons (after the same 0.75 s
+    /// rest, or at once in the hover-expanded strip), and stays while the pointer is on it or back on either
+    /// tab of the pair. Never in the icons-only strip (no buttons there), mid-drag or while the bar is hidden.
+    private func updatePill() {
+        let idx = tabViews.indices.filter { tabViews[$0].tabID.map(pair.contains) == true }
+        var on = false
+        if idx.count == 2, !tabViews[idx[0]].iconOnly, draggingTab == nil, revealed, !dragHidden, !occluded, isVisible {
+            if idx.contains(where: { tabViews[$0].buttonsShown }) {
+                on = true
+            } else if !pill.isHidden {
+                let p = root.convert(mouseLocationOutsideOfEventStream, from: nil)
+                on = pill.frame.contains(p) || idx.contains { root.convert(slotFrame($0), from: container).contains(p) }
+            }
+        }
+        if on {
+            let a = root.convert(slotFrame(idx[0]), from: container), b = root.convert(slotFrame(idx[1]), from: container)
+            let barBottom = root.convert(NSPoint(x: 0, y: container.bounds.height - barHeight), from: container).y
+            pill.vertical = vertical
+            pill.frame = Geometry.seamPill(a, b, vertical: vertical, buttonColumnX: a.maxX - TabView.buttonColumnInset,
+                                           barBottom: barBottom, size: SeamPill.size, in: root.bounds)
+        }
+        guard on == pill.isHidden else { if on { updateCornerMask() }; return }
+        pill.isHidden = !on
+        updateCornerMask()
+    }
+
+    /// A split that can't fit: the tab you tried shakes and a short notice says why (SplitNotice).
+    func refuseSplit(_ why: String, tab id: UUID) {
+        guard isVisible, revealed, !dragHidden, !occluded, let t = tabViews.first(where: { $0.tabID == id }) else { return }
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            // Side to side and settling, like a wrong password. Core Animation runs it; nothing per frame here.
+            let shake = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            shake.values = [0, -7, 6, -5, 4, -2, 0]
+            shake.duration = 0.35
+            shake.isAdditive = true
+            t.wantsLayer = true
+            t.layer?.add(shake, forKey: "shake")
+        }
+        SplitNotice.show(why, anchor: convertToScreen(t.convert(t.bounds, to: nil)), window: group?.frame.map(Screens.flip),
+                         placement: placement, bar: self)
+    }
+
+    /// The tabs' strip or the sidebar on screen, without the reach over the window's corners.
+    var tabsScreenRect: NSRect {
+        if placement == .top && !overlayMode { return NSRect(x: frame.minX, y: frame.maxY - barHeight, width: frame.width, height: barHeight) }
+        return convertToScreen(root.convert(background.frame, to: nil)).intersection(frame)
+    }
+
     private static let plusSymbol = NSImage(systemSymbolName: "plus", accessibilityDescription: "Add Window")?
         .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
 
@@ -413,10 +497,16 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     private func layoutTabs(updateHighlight: Bool = true) {
         container.frame = background.bounds
-        if !vertical { sizeButtons.forEach { $0.isHidden = true }; sizeDivider.isHidden = true }
+        if !vertical {
+            sizeButtons.forEach { $0.isHidden = true }
+            sizeDivider.isHidden = true
+            groupsHeader.isHidden = true
+            sizeHeader.isHidden = true
+        }
         if vertical { layoutVertical() } else { layoutHorizontal() }
         if updateHighlight, draggingTab == nil { placeHighlight(animated: false) }
         if let o = dropOverlay { o.frame = dropRect(); layoutDropLabel(o) }
+        if !pill.isHidden { updatePill() }
     }
 
     /// While the window's edge next to the sidebar is dragged: lays the rows out for `w`. A docked
@@ -441,13 +531,15 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     /// Trims the panel to the tabs plus, where they meet the window, the slivers outside the window's two
     /// rounded corners there, so the glass fills those corners instead of showing what's behind. None while
-    /// the bar floats over the window or is expanded on hover.
+    /// the bar floats over the window or is expanded on hover. The split's seam pill, hanging below the top
+    /// bar, is let through too while it shows.
     private func updateCornerMask() {
         root.wantsLayer = true
         let b = root.bounds
         let r = windowCorner
         guard !overlayMode, !expanding, b.width > r, b.height > r else { root.layer?.mask = nil; return }
         let p = CGMutablePath()
+        var path: CGPath = p
         // A sliver: the square corner, along both edges for r, and the window's arc between them.
         func notch(corner c: CGPoint, center o: CGPoint, from a0: CGFloat, to a1: CGFloat) {
             p.move(to: c)
@@ -459,6 +551,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             p.addRect(CGRect(x: 0, y: r, width: b.width, height: b.height - r))
             notch(corner: CGPoint(x: 0, y: r), center: CGPoint(x: r, y: 0), from: hp, to: 2 * hp)
             notch(corner: CGPoint(x: b.width, y: r), center: CGPoint(x: b.width - r, y: 0), from: 0, to: hp)
+            if !pill.isHidden {
+                let h = pill.frame.height / 2
+                path = path.union(CGPath(roundedRect: pill.frame, cornerWidth: h, cornerHeight: h, transform: nil))
+            }
         } else if placement == .left {
             let e = b.width - r                       // the window's left edge
             p.addRect(CGRect(x: 0, y: 0, width: e, height: b.height))
@@ -473,7 +569,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         m.frame = b
-        m.path = p
+        m.path = path
         CATransaction.commit()
         root.layer?.mask = m
     }
@@ -515,10 +611,13 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         let bs: CGFloat = 28, bGap: CGFloat = 2
         let stacked = iconOnly || expanding
         let nb = CGFloat(sizeButtons.count)
-        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs
+        // Side by side, each row of buttons has a small header over it ("Groups", "Tab Size"). The stacked
+        // height reserved while expanded already has room for them.
+        let hh = Self.footerHeaderH
+        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs + hh
         // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
         let ns = CGFloat(switchButtons.count)
-        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs) + 2 * switcherPad
+        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs + hh) + 2 * switcherPad
         let footer = sizeH + 8 + switcherH
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
         let avail = y - 8 - addH - gap - footer
@@ -568,11 +667,16 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
                 : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
         }
+        // Headers over the rows of buttons, lined up with the dividers. None in the icons-only strip.
+        let headerX = (rowX + 6).rounded(), headerW = max(0, rowW - 12)
+        sizeHeader.isHidden = vertical
+        groupsHeader.isHidden = vertical || switchButtons.isEmpty
+        if !vertical { sizeHeader.frame = NSRect(x: headerX, y: a.minY + 8 + bs + 1, width: headerW, height: hh - 2) }
         // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
         // between them.
         sizeDivider.isHidden = switchButtons.isEmpty
         if !switchButtons.isEmpty {
-            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs)
+            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs + hh)
             let base = sizeTop + switcherPad
             let m = CGFloat(switchButtons.count)
             // A row that doesn't fit gets smaller buttons.
@@ -583,7 +687,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                     ? NSRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
                     : NSRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
             }
-            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb
+            if !vertical { groupsHeader.frame = NSRect(x: headerX, y: base + sb + 1, width: headerW, height: hh - 2) }
+            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb + hh
             let lw = vertical ? sb - 8 : max(0, rowW - 12)
             let lx = (rowX + (rowW - lw) / 2).rounded()
             let mid = (switcherPad / 2).rounded(.down)
@@ -656,6 +761,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         dragOffsetX = q.x - t.frame.minX
         dragOffsetY = q.y - t.frame.minY
         pairOutline.isHidden = true      // the tabs come apart while dragging; placed again after
+        updatePill()
         t.removeFromSuperview()
         container.addSubview(t)          // draw above the other tabs
     }
@@ -779,15 +885,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// reaches `windowCorner` over it to fill its rounded corners; in Auto-Hide (or with no room above) it
     /// floats as a pill over the window's top edge. A sidebar sits beside the window, as tall as it, or
     /// floats over its edge (Auto-Hide, or a split showing).
-    /// Where the bar sits at rest, in AX coordinates. Hover-expanded, the sidebar floats over its own
-    /// window by design, so whether another window covers it is judged on the strip: judged on the expanded
-    /// panel, a window opening over the group (one that isn't a tab yet) closed the expansion at once.
-    var restingAXFrame: CGRect {
-        guard expanding, let w = lastWindowFrame, let g = group else { return Screens.flip(frame) }
-        return BarFrame.compute(window: w, placement: placement, sideWidth: sideWidth, shownWidth: sideWidth,
-                                expanding: false, floats: g.autoHides, autoHide: Prefs.autoHide, visibleTop: nil).panel
-    }
-
     func position(for windowFrame: CGRect, _ g: TabGroup) {
         let widthChanged = sideWidth != g.sidebarWidth
         placement = g.placement
@@ -913,6 +1010,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         guard on != dragHidden || alphaValue != (on ? 0 : 1) else { return }
         dragHidden = on
         syncMouse()
+        if on { updatePill() }
         guard animated else { settleAlpha(); return }
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.15
@@ -926,6 +1024,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         if on { expander.collapse() }
         root.isHidden = on
         syncMouse()
+        if on { updatePill() }
         if !on, isVisible { orderFrontRegardless() }
     }
 
@@ -933,6 +1032,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     func setRevealed(_ on: Bool, animated: Bool) {
         revealed = on
         syncMouse()
+        if !on { updatePill() }
         updateHint(animated: animated)
         if slides {
             background.alphaValue = 1
@@ -1056,6 +1156,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         endRename(save: true)
         expander.collapse()
         if isVisible { orderOut(nil) }
+        updatePill()
         space = nil
     }
     func invalidate() { layoutKey = nil }

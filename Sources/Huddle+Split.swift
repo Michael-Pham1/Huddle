@@ -58,6 +58,10 @@ extension Huddle {
         widenForPair(g, keepRight: false)
         if let why = splitProblem(g, s.left, s.right) {
             NSLog("Huddle: \(why); ending the split")
+            // Same notice as a refused ⌥-click, on the side that didn't fit: the one you clicked, unless that's
+            // the side that stays (the focused one), then its partner.
+            let kept = [g.activeTab, switchTarget].compactMap { $0 }.first { s.contains($0) }
+            g.bar.refuseSplit(why, tab: (kept == s.left ? s.right : s.left).id)
             g.split = nil
         } else {
             let r = clampedRatio(g, s)
@@ -71,7 +75,7 @@ extension Huddle {
     /// partner on the same side; otherwise `other` goes on the right. Any earlier split ends.
     func startSplit(_ g: TabGroup, keep: Tab, with other: Tab) {
         guard keep != other, g.tabs.contains(keep), g.tabs.contains(other) else { return }
-        if let why = splitProblem(g, keep, other) { NSSound.beep(); NSLog("Huddle: \(why)"); return }
+        if let why = splitProblem(g, keep, other) { NSLog("Huddle: \(why)"); g.bar.refuseSplit(why, tab: other.id); return }
         let old = g.split
         let focused = g.activeTab
         let wasShowing = g.isSplitShowing

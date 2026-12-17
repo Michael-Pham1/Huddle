@@ -57,13 +57,18 @@ final class TabView: NSView, NSViewToolTipOwner {
         }
     }
     private(set) var state: State
-    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
+    /// The pointer is on the tab, or its hover buttons show (or stop showing). The bar puts the split's
+    /// seam pill up from this (see TabBar.updatePill).
+    var onHoverChange: (() -> Void)?
+    private(set) var hovering = false { didSet { if hovering != oldValue { needsDisplay = true; onHoverChange?() } } }
     /// The hover buttons appear only after the pointer has rested on the tab this long, so passing over
     /// a tab can't remove or close anything by accident.
     private static let buttonDelay: TimeInterval = 0.75
     private var buttonTimer: Timer?
     // The label makes room for the buttons only while they show, so tabs show more of the name otherwise.
-    private var buttonsShown = false { didSet { if buttonsShown != oldValue { needsDisplay = true; needsLayout = true } } }
+    private(set) var buttonsShown = false {
+        didSet { if buttonsShown != oldValue { needsDisplay = true; needsLayout = true; onHoverChange?() } }
+    }
     private var hoveredButton: Int? { didSet { if hoveredButton != oldValue { needsDisplay = true } } }
     private let label = NSTextField(labelWithString: "")
     private let subLabel = NSTextField(labelWithString: "")
@@ -78,7 +83,7 @@ final class TabView: NSView, NSViewToolTipOwner {
     private static let removeImage = NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "Remove from group")   // pop it out of the group
     /// Size and weight for the button symbols. Combined with the color in draw(): a configuration
     /// with only a color would replace this one, and the symbols would draw at the default size.
-    private static let symbolSize = NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
+    static let symbolSize = NSImage.SymbolConfiguration(pointSize: 8, weight: .bold)
     /// Left to right (the owner's order): close window, remove from group.
     private var buttons: [HoverButton] {
         guard kind == .tab, !iconOnly else { return [] }
@@ -92,6 +97,8 @@ final class TabView: NSView, NSViewToolTipOwner {
     private func buttonRect(_ i: Int, of n: Int) -> NSRect {
         NSRect(x: bounds.width - 21 - CGFloat(n - 1 - i) * 18, y: (bounds.height - 16) / 2, width: 16, height: 16)
     }
+    /// The middle of the two buttons' column, from a tab's right edge (the split's seam pill lines up with it).
+    static let buttonColumnInset: CGFloat = 21 + 18 - (18 + 16) / 2
     /// The hover button under a point in window coordinates.
     private func button(at windowPoint: NSPoint) -> Int? {
         let p = convert(windowPoint, from: nil)
