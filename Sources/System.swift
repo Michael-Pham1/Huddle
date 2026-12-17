@@ -230,17 +230,17 @@ enum Screens {
     }
     /// From one window-server call: the normal-level windows on screen, front to back, with their frames
     /// (AX coordinates), and Huddle's own windows on screen (any level), front to back.
-    static func windowStack() -> (stack: [(id: CGWindowID, frame: CGRect)], own: [CGWindowID]) {
+    static func windowStack() -> (stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)], own: [CGWindowID]) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return ([], []) }
         let me = ProcessInfo.processInfo.processIdentifier
-        var stack: [(id: CGWindowID, frame: CGRect)] = [], own: [CGWindowID] = []
+        var stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)] = [], own: [CGWindowID] = []
         for w in list {
             guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
             if pid == me { own.append(id); continue }
             guard (w[kCGWindowLayer as String] as? Int) == 0, let d = w[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: d) else { continue }
-            stack.append((id, r))
+            stack.append((id, pid, r))
         }
         return (stack, own)
     }

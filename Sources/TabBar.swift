@@ -779,15 +779,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     /// reaches `windowCorner` over it to fill its rounded corners; in Auto-Hide (or with no room above) it
     /// floats as a pill over the window's top edge. A sidebar sits beside the window, as tall as it, or
     /// floats over its edge (Auto-Hide, or a split showing).
-    /// Where the bar sits at rest, in AX coordinates. Hover-expanded, the sidebar floats over its own
-    /// window by design, so whether another window covers it is judged on the strip: judged on the expanded
-    /// panel, a window opening over the group (one that isn't a tab yet) closed the expansion at once.
-    var restingAXFrame: CGRect {
-        guard expanding, let w = lastWindowFrame, let g = group else { return Screens.flip(frame) }
-        return BarFrame.compute(window: w, placement: placement, sideWidth: sideWidth, shownWidth: sideWidth,
-                                expanding: false, floats: g.autoHides, autoHide: Prefs.autoHide, visibleTop: nil).panel
-    }
-
     func position(for windowFrame: CGRect, _ g: TabGroup) {
         let widthChanged = sideWidth != g.sidebarWidth
         placement = g.placement
