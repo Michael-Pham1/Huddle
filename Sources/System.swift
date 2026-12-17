@@ -1,9 +1,7 @@
 // Huddle — group windows from different apps into one tabbed window.
 //
-// How it works: every group has one frame. The active tab's app window is moved into
-// that frame and a tab bar is drawn on top of it; the group's other apps are hidden
-// (like ⌘H). Hidden apps don't appear in Mission Control, so each group shows up as a
-// single window there.
+// Each tab holds a window. The selected window fills the group's frame, and the bar
+// sits above it. Other tabs are put away by hiding their app, stacking or minimizing.
 
 import AppKit
 import QuartzCore
@@ -51,8 +49,7 @@ enum Spaces {
         _ = assign(cid, pid, space)
         _ = assign(cid, pid, 0)
     }
-    /// Spaces holding the app's normal-size windows, straight from the window server
-    /// (Accessibility often can't see a window on another Space).
+    /// Fall back to the app's normal-sized windows when the selected window's Space is unavailable.
     static func ofApp(_ pid: pid_t) -> Set<UInt64> {
         guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return [] }
         var found = Set<UInt64>()
@@ -69,6 +66,7 @@ enum Spaces {
 // MARK: - Accessibility helpers
 
 enum AX {
+    static let primaryWindowAttributes = [kAXMainWindowAttribute, kAXFocusedWindowAttribute]
     static func copy(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
         var v: CFTypeRef?
         return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
@@ -80,41 +78,37 @@ enum AX {
     static func string(_ el: AXUIElement, _ name: String) -> String? { copy(el, name) as? String }
     static func bool(_ el: AXUIElement, _ name: String) -> Bool { (copy(el, name) as? Bool) ?? false }
     static func elements(_ el: AXUIElement, _ name: String) -> [AXUIElement] {
-        guard let arr = copy(el, name) as? [AnyObject] else { return [] }
-        return arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+        elementList(el, name).0
     }
-    static func windows(pid: pid_t) -> [AXUIElement] { elements(AXUIElementCreateApplication(pid), kAXWindowsAttribute) }
+    static func elementList(_ el: AXUIElement, _ name: String) -> ([AXUIElement], AXError) {
+        var value: CFTypeRef?
+        let error = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+        guard error == .success, let arr = value as? [AnyObject] else { return ([], error) }
+        return (arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }, error)
+    }
+    static let pickerMessagingTimeout: Float = 0.1
 
-    static func isUsable(_ w: AXUIElement) -> Bool {
-        guard string(w, kAXRoleAttribute) == kAXWindowRole, !bool(w, kAXMinimizedAttribute) else { return false }
-        let sub = string(w, kAXSubroleAttribute)
-        return sub == nil || sub == kAXStandardWindowSubrole
-    }
-    private static func isAnyWindow(_ w: AXUIElement) -> Bool {
-        string(w, kAXRoleAttribute) == kAXWindowRole && !bool(w, kAXMinimizedAttribute)
-    }
-    /// The app's main standard window.
-    static func mainWindow(pid: pid_t) -> AXUIElement? {
+    /// Picker requests are interactive and can reach apps that are busy or unresponsive.
+    static func pickerApplication(_ pid: pid_t) -> AXUIElement {
         let app = AXUIElementCreateApplication(pid)
-        for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-            if let w = element(app, name), isUsable(w) { return w }
-        }
-        return windows(pid: pid).first(where: isUsable)
+        AXUIElementSetMessagingTimeout(app, pickerMessagingTimeout)
+        return app
     }
-    /// Any real window, including a hidden app's (some apps report those as "dialogs").
-    static func anyWindow(pid: pid_t) -> AXUIElement? {
-        if let w = mainWindow(pid: pid) { return w }
-        let app = AXUIElementCreateApplication(pid)
-        for name in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
-            if let w = element(app, name), isAnyWindow(w) { return w }
-        }
-        return windows(pid: pid).first(where: isAnyWindow)
+
+    static func acceptsTab(_ window: AXUIElement, hidden: Bool) -> Bool {
+        guard let frame = frame(window) else { return false }
+        var resizable = DarwinBoolean(false)
+        AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &resizable)
+        return WindowTabs.accepts(role: string(window, kAXRoleAttribute), subrole: string(window, kAXSubroleAttribute),
+                                  hidden: hidden, resizable: resizable.boolValue,
+                                  hasMinimizeButton: element(window, kAXMinimizeButtonAttribute) != nil,
+                                  size: frame.size)
     }
-    /// Whether the app has any window at all (minimized ones count).
-    static func hasAnyWindow(pid: pid_t) -> Bool {
-        let app = AXUIElementCreateApplication(pid)
-        if element(app, kAXMainWindowAttribute) != nil || element(app, kAXFocusedWindowAttribute) != nil { return true }
-        return !windows(pid: pid).isEmpty
+
+    /// A retained AppKit window can keep its server ID after close, but its AX element is invalid.
+    static func isInvalidWindow(_ w: AXUIElement) -> Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &value) == .invalidUIElement
     }
     static func frame(_ w: AXUIElement) -> CGRect? {
         guard let p = copy(w, kAXPositionAttribute), let s = copy(w, kAXSizeAttribute),
@@ -124,21 +118,44 @@ enum AX {
         return CGRect(origin: pt, size: sz)
     }
     static func setFrame(_ w: AXUIElement, _ r: CGRect) {
+        guard isSelectedWindow(w) else { return }
         var pt = r.origin, sz = r.size
         guard let pv = AXValueCreate(.cgPoint, &pt), let sv = AXValueCreate(.cgSize, &sz) else { return }
         AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
         AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, pv)
         AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, sv)
     }
-    static func focus(_ w: AXUIElement, pid: pid_t) {
-        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    /// Only the representative of an AppKit tab set can be on screen or in the app's
+    /// AX window list. Check at mutations as a merge can run without an AX notification.
+    static func isSelectedWindow(_ w: AXUIElement, pid knownPID: pid_t? = nil) -> Bool {
+        guard let id = windowID(w) else { return false }
+        if Screens.windowPresence([id])?[id] == true { return true }
+        var pid: pid_t = 0
+        if let knownPID { pid = knownPID }
+        else if AXUIElementGetPid(w, &pid) != .success { return false }
+        let app = AXUIElementCreateApplication(pid)
+        if primaryWindowAttributes.contains(where: { element(app, $0).flatMap(windowID) == id }) { return true }
+        return elements(app, kAXWindowsAttribute).contains { windowID($0) == id }
+    }
+    static func raise(_ w: AXUIElement) {
+        if isSelectedWindow(w) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+    }
+    static func setMinimized(_ w: AXUIElement, _ minimized: Bool) -> Bool {
+        isSelectedWindow(w) &&
+            AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, minimized ? kCFBooleanTrue : kCFBooleanFalse) == .success
+    }
+    static func focus(_ w: AXUIElement, pid: pid_t, frontmost: Bool = true) {
+        guard isSelectedWindow(w, pid: pid) else { return }
+        if frontmost {
+            AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
         AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
         AXUIElementPerformAction(w, kAXRaiseAction as CFString)
     }
     /// Presses the window's close (red) button. Works on hidden apps' windows too.
     @discardableResult
     static func close(_ w: AXUIElement) -> Bool {
-        guard let b = element(w, kAXCloseButtonAttribute) else { return false }
+        guard isSelectedWindow(w), let b = element(w, kAXCloseButtonAttribute) else { return false }
         return AXUIElementPerformAction(b, kAXPressAction as CFString) == .success
     }
     static func windowID(_ w: AXUIElement) -> CGWindowID? {
@@ -172,18 +189,12 @@ enum Screens {
     /// The window's real on-screen frame, straight from the window server. Unlike the
     /// Accessibility position, this updates live while a window is being dragged.
     static func liveBounds(_ wid: CGWindowID) -> CGRect? {
-        guard let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], wid) as? [[String: Any]])?.first,
-              let dict = info[kCGWindowBounds as String] as? NSDictionary,
-              let r = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return nil }
-        return r
+        liveBounds([wid])[wid]
     }
     /// Several windows' live frames from one window-server call (for following drags every frame).
     static func liveBounds(_ wids: [CGWindowID]) -> [CGWindowID: CGRect] {
         guard !wids.isEmpty else { return [:] }
-        // A CFArray of the IDs themselves (no callbacks), as the window server wants.
-        let raw: [UnsafeRawPointer?] = wids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
-        guard let ids = raw.withUnsafeBufferPointer({ CFArrayCreate(nil, UnsafeMutablePointer(mutating: $0.baseAddress), $0.count, nil) }),
-              let list = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] else { return [:] }
+        guard let list = windowDescriptions(wids) else { return [:] }
         var out: [CGWindowID: CGRect] = [:]
         for w in list {
             guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value, let d = w[kCGWindowBounds as String] as? NSDictionary,
@@ -191,6 +202,25 @@ enum Screens {
             out[id] = r
         }
         return out
+    }
+    /// All matching IDs, including hidden and off-Space windows, with their on-screen flags.
+    /// Nil means the server did not answer. An absent key means the server no longer knows that ID.
+    static func windowPresence(_ wids: [CGWindowID]) -> [CGWindowID: Bool]? {
+        guard !wids.isEmpty else { return [:] }
+        guard let list = windowDescriptions(wids) else { return nil }
+        var presence: [CGWindowID: Bool] = [:]
+        for w in list {
+            guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value else { return nil }
+            presence[id] = w[kCGWindowIsOnscreen as String] as? Bool ?? false
+        }
+        return presence
+    }
+    private static func windowDescriptions(_ wids: [CGWindowID]) -> [[String: Any]]? {
+        // A CFArray of the IDs themselves (no callbacks), as the window server wants.
+        let raw: [UnsafeRawPointer?] = wids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard let ids = raw.withUnsafeBufferPointer({ CFArrayCreate(nil, UnsafeMutablePointer(mutating: $0.baseAddress), $0.count, nil) }),
+              let list = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]] else { return nil }
+        return list
     }
     /// The on-screen window IDs, front to back (cheap; see _CGWindowListCreate).
     static func onScreenIDs() -> [CGWindowID] {
@@ -200,17 +230,17 @@ enum Screens {
     }
     /// From one window-server call: the normal-level windows on screen, front to back, with their frames
     /// (AX coordinates), and Huddle's own windows on screen (any level), front to back.
-    static func windowStack() -> (stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)], own: [CGWindowID]) {
+    static func windowStack() -> (stack: [(id: CGWindowID, frame: CGRect)], own: [CGWindowID]) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return ([], []) }
         let me = ProcessInfo.processInfo.processIdentifier
-        var stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)] = [], own: [CGWindowID] = []
+        var stack: [(id: CGWindowID, frame: CGRect)] = [], own: [CGWindowID] = []
         for w in list {
             guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
             if pid == me { own.append(id); continue }
             guard (w[kCGWindowLayer as String] as? Int) == 0, let d = w[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: d) else { continue }
-            stack.append((id, pid, r))
+            stack.append((id, r))
         }
         return (stack, own)
     }
@@ -262,11 +292,11 @@ enum Apps {
         return copy
     }
     /// Regular (Dock) apps that are running, sorted by name.
-    static func candidates(excluding: Set<String>) -> [NSRunningApplication] {
+    static func candidates() -> [NSRunningApplication] {
         let me = Bundle.main.bundleIdentifier
         return NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && !$0.isTerminated }
-            .filter { guard let b = $0.bundleIdentifier else { return false }; return b != me && !excluding.contains(b) }
+            .filter { guard let b = $0.bundleIdentifier else { return false }; return b != me }
             .sorted { ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending }
     }
 }

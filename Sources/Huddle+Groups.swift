@@ -8,8 +8,6 @@ import UniformTypeIdentifiers
 extension Huddle {
     // MARK: Group editing
 
-    func group(containing bid: String) -> TabGroup? { groups.first { $0.members.contains(bid) } }
-
     /// The group's icon in every bar's switcher (nil = its name's first letter).
     func setSymbol(_ g: TabGroup, _ symbol: String?) {
         g.symbol = symbol
@@ -17,65 +15,93 @@ extension Huddle {
         for x in groups { x.bar.update(x) }
     }
 
-    /// Applies the New Group / Edit Group window.
-    func applyEditor(group g: TabGroup?, members bids: [String], title: String?, symbol: String?, anchor: String?) {
-        guard bids.count >= 2 else { return }
-        defer { for x in groups { x.bar.update(x) } }     // every bar's switcher shows every group
-        if let g {
-            g.symbol = symbol
-            let oldActive = g.activeBid
-            let removed = g.members.filter { !bids.contains($0) }
-            for bid in bids where !g.members.contains(bid) { detach(bid) }   // pull from other groups
-            g.members = bids
-            g.title = title
-            g.validateSplit()
-            for bid in removed {
-                g.windows[bid] = nil
-                if let a = Apps.running(bid), a.isHidden { a.unhide() }
-            }
-            let i = oldActive.flatMap { bids.firstIndex(of: $0) } ?? bids.firstIndex { Apps.running($0) != nil } ?? 0
-            g.bar.invalidate()
-            g.syncedFrame = nil
-            switchTo(g, i, activate: true)
-        } else {
-            for bid in bids { detach(bid) }
-            let anchorBid = anchor.flatMap { bids.contains($0) ? $0 : nil }
-                ?? bids.first { Apps.running($0) != nil } ?? bids[0]
-            let g = TabGroup(members: bids, active: bids.firstIndex(of: anchorBid) ?? 0)
-            g.title = title
-            g.symbol = symbol
-            if let a = Apps.running(anchorBid), let w = AX.mainWindow(pid: a.processIdentifier), let f = AX.frame(w) {
-                g.frame = Screens.roomForBar(f, g.room)
-                AX.setFrame(w, g.frame!)
-            }
-            groups.append(g)
-            switchTo(g, g.active, activate: true)
+    /// Applies edits by window number, preserving the order and identity of the tabs that stay.
+    func applyEditor(group: TabGroup?, selected: [WindowChoice], listed: Set<CGWindowID>,
+                     title: String?, symbol: String?, anchor: CGWindowID?) {
+        let selectedIDs = Set(selected.map(\.wid))
+        let kept = group?.tabs.filter { tab in
+            tab.wid.map { selectedIDs.contains($0) || !listed.contains($0) } ?? true
+        } ?? []
+        let additions = selected.compactMap { choice -> (WindowChoice, NSRunningApplication)? in
+            guard tab(for: choice.wid)?.group !== group || group == nil,
+                  let app = choice.currentApp else { return nil }
+            return (choice, app)
         }
+        guard title != nil || !kept.isEmpty || !additions.isEmpty else { return }
+
+        let g = group ?? TabGroup(tabs: [])
+        let removed = g.tabs.filter { !kept.contains($0) }
+        let released = removed.map { ($0, recordRelease($0)) }
+        let transfers = additions.map { choice, app in (choice, app, tab(for: choice.wid)?.tab) }
+        detachTabs(Set(removed + transfers.compactMap { $0.2 }), activate: false)
+        if group == nil { groups.append(g) }
+        for (choice, app, existing) in transfers { attach(choice, app: app, existing: existing, to: g) }
+        g.title = title ?? (g.tabs.isEmpty ? g.title : nil)
+        g.symbol = symbol
+        g.syncedFrame = nil
+        stopWatchingUnusedApps()
+
+        if !g.tabs.isEmpty {
+            let preferred = group == nil ? anchor : nil
+            let index = preferred.flatMap { wid in g.tabs.firstIndex { $0.wid == wid } } ?? g.active
+            switchTo(g, index, activate: true)
+        }
+        for (tab, wasParked) in released { revealReleased(tab, wasParked: wasParked) }
+        refreshAll()
+        saveFreedWindows()
         save()
-        after(Timing.resyncHiddenAfterCreate) { self.syncHiddenFrames() }
     }
 
-    func add(_ bid: String, to g: TabGroup) {
-        guard !g.members.contains(bid) else { return }
-        detach(bid)
-        g.members.append(bid)
+    func add(_ choice: WindowChoice, to g: TabGroup) {
+        guard groups.contains(where: { $0 === g }), let app = choice.currentApp else { return }
+        let existing = tab(for: choice.wid)
+        guard existing?.group !== g else { return }
+        if let existing { detachTabs([existing.tab], activate: false) }
+        attach(choice, app: app, existing: existing?.tab, to: g)
         g.syncedFrame = nil
-        switchTo(g, g.members.count - 1, activate: true)
+        switchTo(g, g.tabs.count - 1, activate: true)
+        saveFreedWindows()
         save()
+    }
+
+    private func attach(_ choice: WindowChoice, app: NSRunningApplication, existing: Tab?, to g: TabGroup) {
+        let tab = existing ?? Tab(bid: choice.bid)
+        let watch = observeApp(app, bid: choice.bid)
+        forgetFreedWindow(choice.wid)
+        bindWindow(choice.window, wid: choice.wid, to: tab, watch: watch)
+        // A transferred tab may keep its AX element after the source unregisters it.
+        watch?.observe(tab, window: choice.window)
+        g.tabs.append(tab)
+    }
+
+    func remove(_ tab: Tab, from g: TabGroup) {
+        updateNativeSelection(for: tab)
+        guard g.tabs.contains(tab) else { return }
+        whenSwitchedAway(from: tab, in: g) { [weak g] in
+            guard let g, g.tabs.contains(tab) else { return }
+            let wasParked = self.recordRelease(tab)
+            self.detachTabs([tab], activate: false)
+            self.revealReleased(tab, wasParked: wasParked)
+            self.stopWatchingUnusedApps()
+            self.updateHotKeys()
+            self.refreshAll()
+            self.saveFreedWindows()
+            self.save()
+        }
     }
 
     func moveTab(_ g: TabGroup, from: Int, to: Int) {
-        guard g.members.indices.contains(from), g.members.indices.contains(to), from != to else { return }
-        let activeBid = g.activeBid
+        guard g.tabs.indices.contains(from), g.tabs.indices.contains(to), from != to else { return }
+        let activeTab = g.activeTab
         let oldSplit = g.split
         let wasShowing = g.isSplitShowing
-        let bid = g.members.remove(at: from)
-        g.members.insert(bid, at: to)
+        let tab = g.tabs.remove(at: from)
+        g.tabs.insert(tab, at: to)
         if let s = g.split {
-            if let p = s.partner(of: bid), let pi = g.members.firstIndex(of: p), let bi = g.members.firstIndex(of: bid) {
+            if let p = s.partner(of: tab), let pi = g.tabs.firstIndex(of: p), let bi = g.tabs.firstIndex(of: tab) {
                 // A side dropped on the other side of its partner swaps them; anywhere else ends the split.
                 if abs(pi - bi) == 1 {
-                    if (bi < pi) != (bid == s.left) { g.split = Split(left: s.right, right: s.left, ratio: 1 - s.ratio) }
+                    if (bi < pi) != (tab == s.left) { g.split = Split(left: s.right, right: s.left, ratio: 1 - s.ratio) }
                 } else {
                     g.split = nil
                 }
@@ -84,7 +110,7 @@ extension Huddle {
                 g.validateSplit()        // a tab dropped between the two sides goes after the pair
             }
         }
-        if let activeBid, let i = g.members.firstIndex(of: activeBid) { g.active = i }
+        if let activeTab, let i = g.tabs.firstIndex(of: activeTab) { g.active = i }
         if g.split != oldSplit {
             splitChanged(g, reshow: wasShowing)
             return
@@ -94,39 +120,6 @@ extension Huddle {
     }
 
     // MARK: Sidebar
-
-    /// A window title as a sidebar row shows it: without the app's own name when that's tacked on with a
-    /// separator ("general - CMUSV - Slack" → "general - CMUSV"), and nil when nothing else is left.
-    static func cleanTitle(_ raw: String?, app: String) -> String? {
-        func tidy(_ s: String) -> String {
-            s.replacingOccurrences(of: "\u{200E}", with: "").replacingOccurrences(of: "\u{200F}", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        guard var t = raw.map(tidy), !t.isEmpty else { return nil }
-        let name = tidy(app)
-        for sep in [" - ", " — ", " – ", " | ", " · "] {
-            if t.hasSuffix(sep + name) { t = String(t.dropLast(sep.count + name.count)) }
-            if t.hasPrefix(name + sep) { t = String(t.dropFirst(sep.count + name.count)) }
-        }
-        t = tidy(t)
-        return t.isEmpty || t.caseInsensitiveCompare(name) == .orderedSame ? nil : t
-    }
-
-    /// Re-reads the window titles of `bids` (only for a sidebar group) and updates the rows in place.
-    func updateTitles(_ g: TabGroup, _ bids: [String]) {
-        guard g.placement.isSide, groups.contains(where: { $0 === g }) else { return }
-        var changed = false
-        for bid in bids {
-            var t: String?
-            if let a = Apps.running(bid), !g.windowless.contains(bid) {
-                // The tab's own window. Hidden apps report theirs as dialogs, so not only mainWindow.
-                let w = a.isHidden ? hiddenWindow(g, bid, a) : (g.watches[bid]?.window ?? window(g, bid, pid: a.processIdentifier))
-                t = Self.cleanTitle(w.flatMap { AX.string($0, kAXTitleAttribute) }, app: Apps.name(bid))
-            }
-            if g.titles[bid] != t { g.titles[bid] = t; changed = true }
-        }
-        if changed { g.bar.update(g) }
-    }
 
     /// Tabs on top, or a sidebar on the left or right. The group's footprint (window plus tabs) stays
     /// where it is: e.g. a full-width window under a top bar gets narrower by the sidebar's width and
@@ -140,11 +133,11 @@ extension Huddle {
             var n = g.frame(inFootprint: o)
             n = Screens.roomForBar(n, g.room)
             g.frame = n
-            // Put the window(s) on screen in place now; hidden members follow via syncHiddenFrames.
+            // Move the shown windows now. syncPutAwayFrames moves hidden and stacked windows.
             if g.isSplitShowing {
-                layoutPair(g, g.watches.mapValues(\.window))
-            } else if let bid = g.activeBid, let a = Apps.running(bid), !a.isHidden,
-                      let w = window(g, bid, pid: a.processIdentifier) {
+                layoutPair(g, g.splitWindows)
+            } else if let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
+                      let w = tab.window {
                 AX.setFrame(w, n)
                 g.frame = AX.frame(w) ?? n
             }
@@ -155,7 +148,7 @@ extension Huddle {
         g.bar.invalidate()
         save()
         refreshAll()
-        after(Timing.resyncHidden) { self.syncHiddenFrames() }
+        after(Timing.resyncHidden) { self.syncPutAwayFrames() }
     }
 
     /// The sidebar's width buttons: the sidebar's outer edge stays put and the window gives or takes the
@@ -168,9 +161,9 @@ extension Huddle {
             let n = Screens.roomForBar(g.frame(inFootprint: o), g.room)
             g.frame = n
             if g.isSplitShowing {
-                layoutPair(g, g.watches.mapValues(\.window))
-            } else if let bid = g.activeBid, let a = Apps.running(bid), !a.isHidden,
-                      let win = window(g, bid, pid: a.processIdentifier) {
+                layoutPair(g, g.splitWindows)
+            } else if let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
+                      let win = tab.window {
                 AX.setFrame(win, n)
                 g.frame = AX.frame(win) ?? n
             }
@@ -180,7 +173,7 @@ extension Huddle {
         g.syncedFrame = nil
         save()
         refreshAll()
-        after(Timing.resyncHidden) { self.syncHiddenFrames() }
+        after(Timing.resyncHidden) { self.syncPutAwayFrames() }
     }
 
     // MARK: Tab bar settings
@@ -222,8 +215,8 @@ extension Huddle {
             // (A split's pair covers that space either way; only how the group frame is counted changes.)
             if let was = autoHideWas, was != Prefs.autoHide, g.placement.isSide, let f = g.frame {
                 g.frame = Prefs.autoHide ? g.outer(of: f) : g.inner(of: f)
-                if !g.isSplitShowing, let bid = g.activeBid, let a = Apps.running(bid), !a.isHidden,
-                   let w = window(g, bid, pid: a.processIdentifier), let n = g.frame {
+                if !g.isSplitShowing, let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
+                   let w = tab.window, let n = g.frame {
                     AX.setFrame(w, n)
                     g.frame = AX.frame(w) ?? n
                 }
@@ -233,9 +226,9 @@ extension Huddle {
                 let fixed = Screens.clampBelowBar(f, previous: nil, room: g.room)
                 if fixed != f {
                     g.frame = g.frame(forPairArea: fixed)
-                    layoutPair(g, g.watches.mapValues(\.window))
+                    layoutPair(g, g.splitWindows)
                 }
-            } else if let w = g.activeBid.flatMap({ g.watches[$0]?.window }), let f = AX.frame(w) {
+            } else if let w = g.activeTab?.window, let f = AX.frame(w) {
                 let fixed = Screens.clampBelowBar(f, previous: nil, room: g.room)
                 if fixed != f { AX.setFrame(w, fixed); g.frame = AX.frame(w) ?? fixed }
             }
@@ -243,6 +236,6 @@ extension Huddle {
         }
         updateFastTimer()
         refreshAll()
-        after(Timing.resyncHidden) { self.syncHiddenFrames() }
+        after(Timing.resyncHidden) { self.syncPutAwayFrames() }
     }
 }

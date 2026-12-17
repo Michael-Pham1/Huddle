@@ -9,87 +9,144 @@ extension Huddle {
     // MARK: Switching tabs
 
     func switchTo(_ g: TabGroup, _ index: Int, activate: Bool) {
-        guard g.members.indices.contains(index) else { return }
-        if g.opening != nil { g.opening = nil; g.openFocus = nil; g.bar.update(g) }   // a new switch cancels a pending open
-        let bid = g.members[index]
-        func ready(_ a: NSRunningApplication?) -> Bool { a.map { !isLaunching($0) && hasWindow($0) } ?? false }
+        guard !screenLocked, g.tabs.indices.contains(index) else { return }
+        let tab = g.tabs[index]
+        updateNativeSelection(for: tab)
+        guard let index = g.tabs.firstIndex(of: tab) else { return }
+        if let pending = g.presentation, pending.tab != g.tabs[index] {
+            g.presentation = nil
+            g.holdDock = false
+        }
+        if g.opening != nil { g.pendingOpen = nil; g.bar.update(g) }   // a new switch cancels a pending open
         // The other side of the split that's showing is already on screen: only the focus moves.
-        if index != g.active, g.isSplitShowing, let cur = g.activeBid, g.partner(of: cur) == bid,
-           let app = Apps.running(bid), !app.isHidden, ready(app) {
+        if index != g.active, g.isSplitShowing, let cur = g.activeTab, g.partner(of: cur) == tab,
+           let app = Apps.running(tab.bid), !app.isHidden, tab.window != nil {
             focusSide(g, index, app, activate: activate)
             return
         }
-        if let app = Apps.running(bid), ready(app) {
+        if let app = Apps.running(tab.bid), tab.window != nil {
             show(g, index, app, activate: activate)
         } else {
-            open(g, index, activate: activate, focus: bid)
+            open(g, tab, activate: activate)
         }
     }
 
-    /// Moves the focus to the other side of the showing split. Nothing hides or moves.
+    /// Focuses the other side of a showing split and moves stacked siblings behind it.
     func focusSide(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
-        let bid = g.members[index]
+        let tab = g.tabs[index]
+        let sameApp = g.activeTab?.bid == tab.bid
+        let needsActivation = activate && !app.isActive
         g.active = index
-        suppressUntil = Date().addingTimeInterval(Timing.focusSettle)
-        switchTarget = bid
-        g.pairShown = g.isSplitShowing
+        if !sameApp || needsActivation {
+            suppressUntil = Date().addingTimeInterval(Timing.focusSettle)
+            switchTarget = tab
+        }
         g.bar.update(g)
         if activate {
-            app.activate()
-            if let w = window(g, bid, pid: app.processIdentifier) { AX.focus(w, pid: app.processIdentifier) }
+            if let w = tab.window {
+                if needsActivation { app.activate() }
+                AX.focus(w, pid: app.processIdentifier, frontmost: needsActivation)
+            }
+        }
+        lastFocused[tab.bid] = tab.id
+        if let partner = g.partner(of: tab), partner.bid == tab.bid {
+            for sibling in g.tabs where sibling.bid == tab.bid && sibling != tab && sibling != partner && !sibling.minimized {
+                stack(sibling, behind: tab, in: g)
+            }
         }
         refreshAll()
         save()
     }
 
-    /// A hidden member's window to resize: the one its tab last showed, else its biggest-looking one
-    /// (never a small panel or dialog).
-    func hiddenWindow(_ g: TabGroup, _ bid: String, _ a: NSRunningApplication) -> AXUIElement? {
-        if let w = g.windows[bid], AX.frame(w) != nil { return w }
-        if let any = AX.anyWindow(pid: a.processIdentifier), let af = AX.frame(any), af.width >= 400, af.height >= 300 { return any }
-        return nil
-    }
-
-    /// Shows a tab whose app is open with a window: unhide it (and the other side, for a split), put it
-    /// in the frame, hide the others.
+    /// Shows the tab's window and, if needed, the other side of its split.
     func show(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
-        let previous = g.active
-        let wasDocked = g.placement.isSide && !g.autoHides
-        // Work out the group's Space before anything changes (from the window it's showing now).
+        let previous = g.activeTab
+        let tab = g.tabs[index]
         let home = activate ? space(of: g) : nil
+        let wasDocked = g.docked
         g.active = index
-        g.revealUntil = Date().addingTimeInterval(Timing.switchFlash)    // auto-hide: flash the bar so you see the switch
-        let bid = g.members[index]
+        g.revealUntil = Date().addingTimeInterval(Timing.switchFlash)
         suppressUntil = Date().addingTimeInterval(Timing.switchSettle)
-        switchTarget = bid
-        animateSplitChange(g)
-        g.pairShown = g.isSplitShowing
-        if wasDocked && g.isSplitShowing {
-            g.holdDock = true
-            // In case the pair never finishes showing.
-            after(Timing.holdDockLimit) { if g.holdDock { g.holdDock = false; self.refreshAll() } }
-        }
+        switchTarget = tab
+        g.syncedFrame = nil
+
+        // A parked split partner returns with its side when the pair is selected again.
+        var shown = [tab]
+        if let partner = g.partner(of: tab), partner.window != nil,
+           g.available(partner) || partner.wid.map(parked.contains) == true { shown.append(partner) }
+        let focus = activate || app.isActive
+        let sameApp = previous != tab && previous?.bid == tab.bid && !app.isHidden
+            && previous.map { g.onScreen[$0] != nil } == true
+        let transition = TabPresentation(tab: tab, previous: previous, focus: focus, activate: activate && !sameApp)
+        g.presentation = transition
+
+        if wasDocked && shown.count == 2 { g.holdDock = true }
         g.bar.update(g)
-        for b in g.shownMembers {
-            guard let a = Apps.running(b) else { continue }
-            if let home { bring(a, g, to: home) }
+        animateSplitChange(g)
+        var hidden: [NSRunningApplication] = []
+        var prepared = Set<String>()
+        for t in shown {
+            guard let a = Apps.running(t.bid), let w = t.window else { continue }
+            let firstForApp = prepared.insert(t.bid).inserted
+            if firstForApp, let home { bring(t, in: g, app: a, to: home) }
             if a.isHidden {
-                // Into its slot while still hidden, so it appears at the right size.
-                if let w = hiddenWindow(g, b, a), !setSlot(g, b, w) { splitRefused(g) }
-                a.unhide()
+                if !t.minimized, !setSlot(g, t, w) { splitRefused(g) }
+                guard firstForApp else { continue }
+                // Window order can't be changed while hidden. Prevent windows in other groups
+                // from appearing at all before the shown notification can raise the target.
+                transition.awaitingApps.insert(t.bid)
+                putAway(t.bid, app: a, beforeUnhide: true, replacing: (g, shown))
+                hidden.append(a)
             }
         }
-        place(g, app, previous: previous, attempts: 15, activate: activate)
-        save()
+        // unhide() can return false while an asynchronous unhide is already underway.
+        for a in hidden { a.unhide() }
+        if transition.awaitingApps.isEmpty { place(g, transition) }
+    }
+
+    func isAwaitingShow(of bid: String) -> Bool {
+        groups.contains { g in
+            g.presentation.map { $0.awaitingApps.contains(bid) || ($0.awaitingRestore != nil && $0.tab.bid == bid) } == true
+        }
+    }
+
+    /// The window a switch is waiting on finished un-minimizing: carry on placing it. Returns whether one was.
+    @discardableResult
+    func restoreFinished(_ wid: CGWindowID) -> Bool {
+        guard let g = groups.first(where: { $0.presentation?.awaitingRestore == wid }), let transition = g.presentation else { return false }
+        transition.awaitingRestore = nil
+        place(g, transition)
+        return true
+    }
+
+    /// AppKit restores the old window order on unhide. Change it as soon as AX says the app is shown.
+    func applicationShown(_ bid: String) {
+        for g in groups {
+            guard let transition = g.presentation, transition.awaitingApps.remove(bid) != nil else { continue }
+            if transition.tab.bid == bid, let app = Apps.running(bid), !transition.tab.minimized,
+               let w = transition.tab.window {
+                AX.focus(w, pid: app.processIdentifier, frontmost: false)
+            }
+            if !transition.isWaiting { place(g, transition) }
+        }
+    }
+
+    private func cancelPresentation(_ g: TabGroup, _ transition: TabPresentation) {
+        guard g.presentation === transition else { return }
+        g.presentation = nil
+        g.holdDock = false
+        if let previous = transition.previous, let i = g.tabs.firstIndex(of: previous) { g.active = i }
+        SplitCurtain.shared.windowsInPlace()
+        refreshAll()
     }
 
     /// Covers a change to or from a split with the curtain's animation (see SplitCurtain). Only when a pair
     /// is involved (before or after), the group is on the Space you're looking at, and something moves.
     func animateSplitChange(_ g: TabGroup) {
         // What was on screen. An app that just quit still counts: its card slides away.
-        let before = g.onScreen.filter { Apps.running($0.key).map { !$0.isHidden } ?? true }
-        var after: [String: CGRect] = [:]
-        for b in g.shownMembers { if let r = g.slot(b) { after[b] = r } }
+        let before = g.onScreen.filter { Apps.running($0.key.bid).map { !$0.isHidden } ?? true }
+        var after: [Tab: CGRect] = [:]
+        for t in g.shownTabs { if let r = g.slot(t) { after[t] = r } }
         guard before.count == 2 || after.count == 2, !before.isEmpty, !after.isEmpty,
               space(of: g) == Spaces.active, before != after else { return }
         SplitCurtain.shared.play(before: before, after: after)
@@ -97,44 +154,29 @@ extension Huddle {
 
     // MARK: Opening an app that isn't open (or has no window)
 
-    func isLaunching(_ app: NSRunningApplication) -> Bool {
-        app.launchDate.map { Date().timeIntervalSince($0) < Timing.launchGrace } ?? false
-    }
-
-    /// Whether the app has a window anywhere. (AX can miss a window on another Space, so the window
-    /// server gets a say too.)
-    func hasWindow(_ app: NSRunningApplication) -> Bool {
-        AX.hasAnyWindow(pid: app.processIdentifier) || !Spaces.ofApp(app.processIdentifier).isEmpty
-    }
-
-    /// The app's real window: main or not, at least 400×300 (so never a splash screen or panel).
-    func bigWindow(_ app: NSRunningApplication) -> AXUIElement? {
-        let pid = app.processIdentifier
-        for w in [AX.mainWindow(pid: pid), AX.anyWindow(pid: pid)].compactMap({ $0 }) {
-            if let f = AX.frame(w), f.width >= 400, f.height >= 300 { return w }
-        }
-        return nil
-    }
-
-    /// Opens a tab's app in the background (or asks it for a window, like clicking its Dock icon) and
-    /// switches to it once its window exists. Until then the current tab stays on screen and the tab
-    /// shows a spinner. Switching straight away made the bar vanish and jump between tabs while the
-    /// app started up.
-    func open(_ g: TabGroup, _ index: Int, activate: Bool, focus: String) {
-        let bid = g.members[index]
-        let app = Apps.running(bid)
-        g.opening = bid
-        g.openFocus = focus
+    /// Keep the active tab in place until this exact tab is bound by the app observer.
+    func open(_ g: TabGroup, _ tab: Tab, activate: Bool) {
+        let pending = TabOpen(tab: tab, activate: activate)
+        g.pendingOpen = pending
         g.bar.update(g)
-        // An app that's still starting up (e.g. opened from the Dock) makes its own window.
-        if app.map(isLaunching) != true { request(bid, visibly: false) }
-        waitForWindow(g, bid, activate: activate, since: Date(), retried: false)
+        let app = Apps.running(tab.bid)
+        let launching = app == nil || app?.isFinishedLaunching == false
+        if app?.isFinishedLaunching != false { request(tab.bid, visibly: false) }
+        // Some apps only create a window when asked to reopen in the foreground.
+        after(launching ? Timing.openRetryLaunching : Timing.openRetryRunning) { [weak g, weak pending] in
+            guard let g, let pending, g.pendingOpen === pending, !self.screenLocked else { return }
+            // Another saved window may be open while the clicked one is waiting for its title.
+            if self.appWatches[tab.bid]?.restore?.windows.isEmpty != false { self.request(tab.bid, visibly: true) }
+        }
+        after(Timing.openGiveUp) { [weak g, weak pending] in
+            guard let g, let pending, g.pendingOpen === pending else { return }
+            g.pendingOpen = nil
+            g.bar.update(g)
+        }
     }
 
-    /// Launches the app, or sends a running one a "reopen" (what a Dock click does, which makes most
-    /// apps open their main window). In the background it launches hidden, so its window can be put
-    /// in the group's frame before you see it.
-    func request(_ bid: String, visibly: Bool) {
+    /// Launches the app, or sends a running one a "reopen" (like clicking its Dock icon).
+    private func request(_ bid: String, visibly: Bool) {
         let running = Apps.running(bid)
         guard let url = running?.bundleURL ?? Apps.url(bid) else { return }
         let cfg = NSWorkspace.OpenConfiguration()
@@ -143,170 +185,223 @@ extension Huddle {
         NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
     }
 
-    func waitForWindow(_ g: TabGroup, _ bid: String, activate: Bool, since start: Date, retried: Bool) {
-        guard g.opening == bid, groups.contains(where: { $0 === g }) else { return }     // cancelled
-        let app = Apps.running(bid)
-        if let app, let w = bigWindow(app) {
-            g.opening = nil
-            g.windows[bid] = w
-            g.windowless.remove(bid)
-            if let f = g.slot(bid), AX.frame(w) != f { AX.setFrame(w, f) }     // usually while it's still hidden
-            // The tab that was clicked. For a split it can be the other side, which may need opening too.
-            let focus = g.openFocus ?? bid
-            g.openFocus = nil
-            guard let fi = g.members.firstIndex(of: focus) else { return }
-            if focus != bid {
-                guard let fapp = Apps.running(focus), bigWindow(fapp) != nil else {
-                    open(g, fi, activate: activate, focus: focus)
-                    return
-                }
-                show(g, fi, fapp, activate: activate)
-            } else {
-                show(g, fi, app, activate: activate)
-            }
-            return
-        }
-        let waited = Date().timeIntervalSince(start)
-        // Some apps don't make a window while hidden. If nothing shows up, ask again in the open.
-        var retried = retried
-        if !retried, waited > (app.map(isLaunching) == true ? Timing.openRetryLaunching : Timing.openRetryRunning) {
-            retried = true
-            request(bid, visibly: true)
-        }
-        guard waited < Timing.openGiveUp else { g.opening = nil; g.openFocus = nil; g.bar.update(g); return }    // give up; the tab stays dim
-        after(Timing.openPoll) {
-            self.waitForWindow(g, bid, activate: activate, since: start, retried: retried)
-        }
+    @discardableResult
+    func completeOpen(in g: TabGroup, tab: Tab, app: NSRunningApplication) -> Bool {
+        guard let pending = g.pendingOpen, pending.tab == tab, tab.window != nil,
+              let index = g.tabs.firstIndex(of: tab) else { return false }
+        g.pendingOpen = nil
+        show(g, index, app, activate: pending.activate)
+        return true
     }
 
     /// The Space a group is on: where its current tab's window is, else the Space you're looking at.
     func space(of g: TabGroup) -> UInt64 {
         if let wid = g.activeWID, let s = Spaces.of(Int(wid)) { return s }
-        return Spaces.active
+        return g.bar.space ?? Spaces.active
     }
 
     /// If the tab's window is on another Space, moves the app's windows onto the group's Space before
     /// it's shown. Otherwise macOS would jump to that Space. Only done when you switch tabs yourself
     /// (click, ⌘J/⌘K, menus): after a ⌘Tab, macOS has already taken you to the app's Space.
-    func bring(_ app: NSRunningApplication, _ g: TabGroup, to space: UInt64) {
+    private func bring(_ tab: Tab, in group: TabGroup, app: NSRunningApplication, to space: UInt64) {
+        guard !groups.contains(where: { $0 !== group && $0.tab(of: tab.bid) != nil }),
+              !freed.values.contains(where: { $0.saved.bid == tab.bid }) else { return }
         let pid = app.processIdentifier
-        // Usually the window this tab showed last is known (hidden apps' windows are visible to AX).
-        if let bid = app.bundleIdentifier, let w = g.windows[bid], let wid = AX.windowID(w), let s = Spaces.of(Int(wid)) {
-            if s != space { Spaces.moveApp(pid, to: space) }
+        if let wid = tab.wid, let from = Spaces.of(Int(wid)) {
+            if from != space { Spaces.moveApp(pid, to: space) }
+        } else {
+            let spaces = Spaces.ofApp(pid)
+            if !spaces.isEmpty && !spaces.contains(space) { Spaces.moveApp(pid, to: space) }
+        }
+    }
+
+    private func place(_ g: TabGroup, _ transition: TabPresentation) {
+        let tab = transition.tab
+        guard g.presentation === transition, g.activeTab == tab,
+              let w = tab.window, let app = Apps.running(tab.bid) else { return }
+        let wasMinimized = tab.minimized
+        let restored = restoreWindow(tab)
+        guard restored else {
+            cancelPresentation(g, transition)
             return
         }
-        let spaces = Spaces.ofApp(pid)
-        if !spaces.isEmpty && !spaces.contains(space) { Spaces.moveApp(pid, to: space) }
+        if let partner = g.partner(of: tab), partner.wid.map(parked.contains) == true { _ = restoreWindow(partner) }
+        // Coming back from the Dock: the previous tab stays until the window lands (see awaitingRestore).
+        if wasMinimized, let wid = tab.wid {
+            transition.awaitingRestore = wid
+            after(Timing.restoreFallback) { if transition.awaitingRestore == wid { self.restoreFinished(wid) } }
+            return
+        }
+        guard let frame = AX.frame(w) else {
+            checkFailedFrame(tab)
+            cancelPresentation(g, transition)
+            return
+        }
+        if g.frame == nil { g.frame = Screens.roomForBar(frame, g.room) }
+        let shown = g.shownTabs
+        if !shown.allSatisfy({ t in t.window.map { setSlot(g, t, $0) } == true }) {
+            splitRefused(g)
+            for t in g.shownTabs { if let tw = t.window { setSlot(g, t, tw) } }
+        }
+        if transition.focus {
+            for t in g.shownTabs where t != tab {
+                if let tw = t.window { AX.raise(tw) }
+            }
+            // Main and raised before the app activates: activation brings the app's main window forward,
+            // which can be its window in another group (that one showed instead of the clicked tab's).
+            AX.focus(w, pid: app.processIdentifier, frontmost: false)
+            lastFocused[tab.bid] = tab.id
+        }
+        if transition.activate {
+            app.activate()
+            AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
+                                         kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+        hideOthers(g, transition)
     }
 
-    func place(_ g: TabGroup, _ app: NSRunningApplication, previous: Int, attempts: Int, activate: Bool) {
-        guard let bid = app.bundleIdentifier, g.activeBid == bid else { return }
-        let pid = app.processIdentifier
-        // Every app on screen for this tab: just this one, or both sides of a split.
-        let shown = g.shownMembers
-        var wins: [String: AXUIElement] = [:]
-        for b in shown { if let a = Apps.running(b), let w = AX.mainWindow(pid: a.processIdentifier) { wins[b] = w } }
-        if let w = wins[bid], wins.count == shown.count {
-            for (b, bw) in wins { g.windows[b] = bw; g.windowless.remove(b) }
-            if g.frame == nil, let f = AX.frame(w) { g.frame = Screens.roomForBar(f, g.room) }
-            // Usually already in place. A side that won't get as narrow as its slot teaches us its minimum
-            // width: move the divider (or end the split if the two can't fit) and place them again.
-            if !wins.allSatisfy({ setSlot(g, $0.key, $0.value) }) {
-                splitRefused(g)
-                for (b, bw) in wins where g.shownMembers.contains(b) { setSlot(g, b, bw) }
+    private func restoreWindow(_ tab: Tab) -> Bool {
+        guard tab.minimized else { return true }
+        guard Apps.running(tab.bid)?.isHidden == false, let window = tab.window,
+              AX.setMinimized(window, false) else { return false }
+        if let wid = tab.wid { parked.remove(wid) }
+        tab.minimized = false
+        return true
+    }
+
+    private func hideOthers(_ g: TabGroup, _ transition: TabPresentation) {
+        // Give the replacement a frame to draw before the old window closes or its app hides.
+        after(Timing.hideOthersDelay) {
+            guard !self.screenLocked, g.presentation === transition, g.activeTab == transition.tab else { return }
+            let shown = Set(g.shownTabs)
+            for other in g.tabs where !shown.contains(other) {
+                self.whenCovered.removeValue(forKey: other)?()
             }
-            // Activating an app only brings its own windows forward. Raise the other side too, so it
-            // isn't left under some other app's window.
-            let focusing = activate || app.isActive
-            if focusing { for (b, bw) in wins where b != bid { AXUIElementPerformAction(bw, kAXRaiseAction as CFString) } }
-            if activate { app.activate(); AX.focus(w, pid: pid) }
-            // Hide the old tab only now that every side is in place, so the desktop never shows through.
-            hideOthers(g, except: Set(g.shownMembers), focus: focusing ? app : nil)
-        } else if attempts > 0 {
-            g.placingUntil = Date().addingTimeInterval(Timing.placingGrace)
-            if attempts == 15 {
-                // Running but no window (e.g. you closed it): "reopen" it like clicking its Dock icon.
-                for b in shown where wins[b] == nil {
-                    guard let url = Apps.running(b)?.bundleURL else { continue }
-                    let cfg = NSWorkspace.OpenConfiguration()
-                    cfg.activates = activate && b == bid
-                    NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in }
+            var bids = Set(g.bids)
+            if let previous = transition.previous { bids.insert(previous.bid) }
+            for bid in bids {
+                if let app = Apps.running(bid) { self.putAway(bid, app: app) }
+            }
+            g.presentation = nil
+            g.holdDock = false
+            SplitCurtain.shared.windowsInPlace()
+            self.refreshAll()
+            self.save()
+        }
+    }
+
+    func putAway(_ bid: String, app: NSRunningApplication, beforeUnhide: Bool = false,
+                 replacing: (group: TabGroup, tabs: [Tab])? = nil) {
+        guard !screenLocked else { return }
+        let entries = tabs(of: bid)
+        guard !entries.isEmpty else { return }
+        if beforeUnhide, entries.contains(where: { $0.tab.wid != nil && $0.tab.window == nil }) {
+            // Hidden apps expose windows from other Spaces, including ones AX couldn't bind at startup.
+            reconnectKnownWindows(app, bid: bid)
+        }
+        var visible: [UUID: [Tab]] = [:]
+        for g in groups {
+            let selected = replacing.flatMap { $0.group === g ? $0.tabs : nil } ?? g.tabsKeepingAppsVisible
+            let shown = selected.filter { $0.bid == bid }
+            if !shown.isEmpty { visible[g.id] = shown }
+        }
+        let showsFreed = freed.values.contains { $0.saved.bid == bid && !$0.minimized }
+        for (g, t) in entries {
+            let local = visible[g.id] ?? []
+            guard !local.contains(t) else { continue }
+            switch WindowTabs.putAway(showsSibling: !local.isEmpty, showsOtherGroup: !visible.isEmpty,
+                                      showsFreedWindow: showsFreed || beforeUnhide) {
+            case .hideApp:
+                if !app.isHidden { app.hide() }
+                return
+            case .stack:
+                if !beforeUnhide, !t.minimized, let shown = local.first(where: { $0 == g.activeTab }) ?? local.first {
+                    stack(t, behind: shown, in: g)
+                }
+            case .minimize:
+                if !t.minimized, let w = t.window, let wid = t.wid, AX.setMinimized(w, true) {
+                    parked.insert(wid)
+                    t.minimized = true
                 }
             }
-            after(Timing.placeRetry) {
-                self.place(g, app, previous: previous, attempts: attempts - 1, activate: activate)
-            }
-        } else if previous != g.active, g.members.indices.contains(previous) {
-            g.active = previous   // the app never showed a window; stay on the old tab
-            refreshAll()
         }
     }
 
-    func hideOthers(_ g: TabGroup, except shown: Set<String>, focus app: NSRunningApplication?) {
-        after(Timing.hideOthersDelay) {
-            for other in g.members where !shown.contains(other) {
-                self.whenCovered.removeValue(forKey: other)?()     // close its window / quit it, now that it's covered
-                if let a = Apps.running(other), !a.isHidden { a.hide() }
-            }
-            g.holdDock = false          // the pair is in place: the sidebar can float over it now
-            SplitCurtain.shared.windowsInPlace()
-            if let app, !app.isActive {
-                app.activate()
-                AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
-                                             kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-            }
-            self.refreshAll()
-        }
+    func stack(_ tab: Tab, behind shown: Tab, in g: TabGroup) {
+        guard let w = tab.window, let slot = g.slot(shown), AX.frame(w) != slot else { return }
+        AX.setFrame(w, slot)
     }
 
-    // MARK: Tab buttons (quit, close window)
-
+    // MARK: Tab actions
 
     /// Runs `action` on a tab's app. If it's the tab you're on, the nearest tab is shown first.
-    func whenSwitchedAway(from bid: String, in g: TabGroup, _ action: @escaping () -> Void) {
-        // A side of the split: it counts as closed from now on, so the split waits for it. If it's on
-        // screen, the other side grows over it to full size first, and the action runs behind it.
-        if let p = g.partner(of: bid) {
+    func whenSwitchedAway(from tab: Tab, in g: TabGroup, excluding: Set<Tab> = [],
+                          activate: Bool = true, _ action: @escaping () -> Void) {
+        guard g.tabs.contains(tab) else { return }
+        // The other side grows to full size first, then the action runs behind it.
+        if let p = g.partner(of: tab) {
             let shownSide = g.isSplitShowing
-            g.windowless.insert(bid)
+            g.split = nil
             g.syncedFrame = nil
-            if shownSide, let pi = g.members.firstIndex(of: p) {
-                whenCovered[bid] = action
-                switchTo(g, pi, activate: true)
-                after(Timing.coveredFallback) { self.whenCovered.removeValue(forKey: bid)?() }
+            if shownSide, !excluding.contains(p), let pi = g.tabs.firstIndex(of: p) {
+                whenCovered[tab] = action
+                switchTo(g, pi, activate: activate)
+                after(Timing.coveredFallback) { self.whenCovered.removeValue(forKey: tab)?() }
                 return
             }
         }
-        guard g.activeBid == bid, let i = g.members.firstIndex(of: bid), let next = nextAfterClosing(g, i) else {
+        guard g.activeTab == tab, let i = g.tabs.firstIndex(of: tab), let next = nextAfterClosing(g, i, excluding: excluding) else {
             action()
             return
         }
-        whenCovered[bid] = action
-        switchTo(g, next, activate: true)
+        whenCovered[tab] = action
+        switchTo(g, next, activate: activate)
         // If the switch never completes (the other app never shows a window), do it anyway.
-        after(Timing.coveredFallback) { self.whenCovered.removeValue(forKey: bid)?() }
+        after(Timing.coveredFallback) { self.whenCovered.removeValue(forKey: tab)?() }
     }
 
-    /// Closes the tab's window, like its red button. The app keeps running and the tab dims
-    /// (click it to reopen the window).
-    func closeWindow(_ bid: String, in g: TabGroup) {
-        guard let app = Apps.running(bid) else { return }
-        let pid = app.processIdentifier
-        // The window this tab shows; otherwise the app's main window. Never a small panel.
-        var w = g.windows[bid].flatMap { AX.frame($0) != nil ? $0 : nil }
-        if w == nil, let any = AX.mainWindow(pid: pid) ?? AX.anyWindow(pid: pid), let f = AX.frame(any),
-           f.width >= 400, f.height >= 300 { w = any }
-        guard let w, AX.element(w, kAXCloseButtonAttribute) != nil else { NSSound.beep(); return }
-        whenSwitchedAway(from: bid, in: g) {
-            AX.close(w)
-            after(Timing.dimAfterClose) { self.updateWindowless() }   // dim the tab
+    /// Closes the tab's window, like its red button. A window with native tabs closes as a whole
+    /// (owner's call, 2026-12-16): AppKit's close button closes only the selected native tab and
+    /// selects the next, which the Huddle tab follows, so this keeps closing until none is left.
+    func closeWindow(_ tab: Tab, in g: TabGroup) {
+        updateNativeSelection(for: tab)
+        guard g.tabs.contains(tab), let w = tab.window,
+              AX.element(w, kAXCloseButtonAttribute) != nil else { NSSound.beep(); return }
+        whenSwitchedAway(from: tab, in: g) {
+            var closed = Set<CGWindowID>()
+            while let selected = tab.window, let wid = tab.wid, closed.insert(wid).inserted {
+                let set = AX.nativeTabSet(selected)
+                if let set { self.appWatches[tab.bid]?.nativeTabs[wid] = set }
+                guard AX.close(selected) else { return }
+                guard set != nil, let watch = self.appWatches[tab.bid], let app = Apps.running(tab.bid) else { break }
+                self.reconcileNativeTabs(watch, app: app)
+            }
+            // A retained AppKit window can lose its AX element immediately but keep its server ID
+            // during the close animation. A successful press and an invalid element confirm this close.
+            if let selected = tab.window, AX.isInvalidWindow(selected),
+               let wid = tab.wid, self.appWatches[tab.bid]?.nativeTabs[wid] == nil {
+                self.removeClosedTabs([tab], activate: false)
+            } else {
+                self.checkClosedWindows([tab], verifyAX: [tab])
+            }
         }
     }
 
-    /// Quits the tab's app (like ⌘Q). It stays in the group as a dimmed tab; click it to open it again.
-    func quit(_ bid: String, in g: TabGroup) {
-        guard let app = Apps.running(bid) else { return }
-        whenSwitchedAway(from: bid, in: g) { app.terminate() }
+    /// Quits the tab's app (like ⌘Q).
+    func quit(_ tab: Tab, in g: TabGroup) {
+        guard let app = Apps.running(tab.bid) else { return }
+        let affected = groups.compactMap { group in
+            group.shownTabs.first { $0.bid == tab.bid }.map { (group, $0) }
+        }
+        if affected.isEmpty { app.terminate(); return }
+        var remaining = affected.count
+        for (group, shown) in affected {
+            whenSwitchedAway(from: shown, in: group, excluding: Set(group.tabs.filter { $0.bid == tab.bid }),
+                             activate: group === g && app.isActive) {
+                remaining -= 1
+                if remaining == 0 { app.terminate() }
+            }
+        }
     }
 
     /// Goes to a group: its current tab, on its own Space.
@@ -318,9 +413,10 @@ extension Huddle {
     /// ⌘⇧J / ⌘⇧K: the previous or next group, in the menu's order. From an app outside every group, the
     /// first press goes back to the group you used last.
     func cycleGroup(_ step: Int) {
+        let groups = nonemptyGroups
         guard trusted, !groups.isEmpty else { return }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if let cur = front.flatMap({ group(containing: $0) }), let i = groups.firstIndex(where: { $0 === cur }) {
+        if let cur = front.flatMap({ focusedGroup(of: $0) }), let i = groups.firstIndex(where: { $0 === cur }) {
             let n = groups.count
             goTo(groups[((i + step) % n + n) % n])
         } else {
@@ -330,8 +426,8 @@ extension Huddle {
 
     func cycle(_ step: Int) {
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-              let g = group(containing: front), g.members.count > 1 else { return }
-        let n = g.members.count
+              let g = focusedGroup(of: front), g.tabs.count > 1 else { return }
+        let n = g.tabs.count
         switchTo(g, ((g.active + step) % n + n) % n, activate: true)
     }
 }

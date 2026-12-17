@@ -1,0 +1,185 @@
+import Foundation
+import CoreGraphics
+
+// MARK: - Saved groups (UserDefaults `groups`, as JSON)
+//
+// `main`'s build reads the same key, so the old fields keep their meaning: `members` is each app with a tab,
+// once, in tab order, and `active` and `split` name apps. Window tabs only add new keys. Pure (no apps,
+// windows or settings), so it's tested (Tests/main.swift).
+
+struct SavedGroup: Codable, Equatable {
+    var title: String?
+    var id: UUID
+    var members: [String]          // bundle IDs, each once, in tab order
+    var active: Int                // the active tab's app, as an index into `members`
+    var frame: CGRect?
+    // Optional, so groups saved before split view still load (and older builds ignore these).
+    var split: [String]?           // [left, right] apps
+    var ratio: Double?
+    var placement: String?         // nil = top
+    var sidebarWidth: Double?
+    var symbol: String?            // nil = the name's first letter
+    // Window tabs. Missing in saves from before them, and after `main`'s build saved (it drops keys it doesn't know).
+    var tabs: [SavedTab]?
+    var activeTab: UUID?
+    var splitTabs: [UUID]?         // [left, right]
+}
+
+/// A tab and what finds its window again. A window number only means something for the run of the app that
+/// had it, so the app's pid and launch date go with it.
+struct SavedTab: Codable, Equatable {
+    var id: UUID
+    var bid: String
+    var wid: CGWindowID?
+    var pid: pid_t?
+    var launchDate: Date?
+    var title: String?             // the window's title as last read
+
+    func matches(pid: pid_t, launchDate: Date?) -> Bool {
+        sameAppRun(savedPID: self.pid, savedDate: self.launchDate, pid: pid, launchDate: launchDate)
+    }
+}
+
+/// A released window is identified only within the app run that owned its window number.
+struct SavedFreedWindow: Codable, Equatable {
+    let wid: CGWindowID
+    let bid: String
+    let pid: pid_t
+    let launchDate: Date
+    var title: String? = nil
+
+    func matches(pid: pid_t, launchDate: Date?) -> Bool {
+        sameAppRun(savedPID: self.pid, savedDate: self.launchDate, pid: pid, launchDate: launchDate)
+    }
+}
+
+extension SavedGroup {
+    /// What the group comes back as: its tabs, the active tab's index, and the split's two tab ids. A save
+    /// without tabs gets one tab per member app, with no window yet. A saved window number is kept only while
+    /// `sameRun` says its app is still the run that saved it (same pid and launch date): after a relaunch or a
+    /// reboot the number could name another window.
+    func restore(sameRun: (SavedTab) -> Bool) -> (tabs: [SavedTab], active: Int, split: [UUID]?) {
+        var tabs = self.tabs ?? []
+        if tabs.isEmpty { tabs = members.map { SavedTab(id: UUID(), bid: $0) } }
+        for i in tabs.indices where tabs[i].wid != nil && !sameRun(tabs[i]) { tabs[i].wid = nil }
+        func first(_ bid: String) -> Int? { tabs.firstIndex { $0.bid == bid } }
+        let byApp = members.isEmpty ? nil : first(members[min(max(0, active), members.count - 1)])
+        let active = activeTab.flatMap { id in tabs.firstIndex { $0.id == id } } ?? byApp ?? 0
+        let split = splitTabs ?? self.split?.compactMap { b in first(b).map { tabs[$0].id } }
+        return (tabs, active, split?.count == 2 ? split : nil)
+    }
+}
+
+private func sameAppRun(savedPID: pid_t?, savedDate: Date?, pid: pid_t, launchDate: Date?) -> Bool {
+    savedPID == pid && savedDate != nil && savedDate == launchDate
+}
+
+/// The grace uses monotonic time and accrues only while Huddle can inspect the session.
+struct RestoreGrace {
+    private var remaining: TimeInterval
+    private var started: TimeInterval?
+    init(duration: TimeInterval) { remaining = duration }
+
+    mutating func resume(at now: TimeInterval) {
+        if started == nil { started = now }
+    }
+
+    mutating func pause(at now: TimeInterval) {
+        remaining = timeLeft(at: now)
+        started = nil
+    }
+
+    func timeLeft(at now: TimeInterval) -> TimeInterval {
+        max(0, remaining - (started.map { now - $0 } ?? 0))
+    }
+
+    func expired(at now: TimeInterval, locked: Bool) -> Bool {
+        !locked && started != nil && timeLeft(at: now) == 0
+    }
+}
+
+enum TabRestore {
+    struct Window {
+        let wid: CGWindowID
+        let title: String?
+    }
+
+    struct Result {
+        var matches: [UUID: CGWindowID] = [:]
+        var extras: [CGWindowID] = []
+        var drops: [UUID] = []
+    }
+
+    /// The input is one app's waiting tabs in saved order. Live reservations cover windows AX
+    /// can't see on another Space. The caller excludes windows that are freed or already bound.
+    static func match(_ tabs: [SavedTab], windows: [Window], pid: pid_t, launchDate: Date?,
+                      appName: String, reserved: Set<CGWindowID> = [], finalize: Bool,
+                      hasBoundTab: Bool = false, preferred: UUID? = nil) -> Result {
+        var result = Result()
+        var available = windows.map(Optional.some)
+        func claim(_ tab: SavedTab, where matches: (Window) -> Bool) {
+            guard let i = available.firstIndex(where: { $0.map(matches) == true }) else { return }
+            result.matches[tab.id] = available[i]?.wid
+            available[i] = nil
+        }
+
+        for tab in tabs where tab.matches(pid: pid, launchDate: launchDate) {
+            claim(tab) { $0.wid == tab.wid }
+        }
+        let unresolved = tabs.filter { result.matches[$0.id] == nil }
+        let waiting = unresolved.filter { tab in
+            !tab.matches(pid: pid, launchDate: launchDate) || tab.wid.map(reserved.contains) != true
+        }
+
+        // Discord's initial pop-out title is replaced with the stream name by an AX title event.
+        func title(_ raw: String?) -> String? {
+            guard let raw, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  finalize || appName != "Discord" || raw != "Discord Popout" else { return nil }
+            return raw
+        }
+        for tab in waiting {
+            if let exact = title(tab.title) { claim(tab) { title($0.title) == exact } }
+        }
+        for tab in waiting where result.matches[tab.id] == nil {
+            if let cleaned = cleanTitle(title(tab.title), app: appName) {
+                claim(tab) { cleanTitle(title($0.title), app: appName) == cleaned }
+            }
+        }
+        let unmatched = waiting.filter { result.matches[$0.id] == nil }
+        // Give named tabs the full grace for a title event. Legacy and untitled tabs can bind in order.
+        if finalize || unmatched.allSatisfy({ $0.title == nil }) {
+            let leftovers = available.compactMap { $0 }
+            for (tab, window) in zip(unmatched, leftovers) {
+                result.matches[tab.id] = window.wid
+            }
+            result.extras = leftovers.dropFirst(unmatched.count).map(\.wid)
+        }
+        if finalize {
+            var drops = unmatched.filter { result.matches[$0.id] == nil }
+            if !hasBoundTab && result.matches.isEmpty && unresolved.count == waiting.count,
+               let keep = drops.first(where: { $0.id == preferred }) ?? drops.first {
+                drops.removeAll { $0.id == keep.id }
+            }
+            result.drops = drops.map(\.id)
+        }
+        return result
+    }
+
+    /// A window title as a sidebar row shows it: without the app's own name when that's tacked on with a
+    /// separator ("general - CMUSV - Slack" → "general - CMUSV"), and nil when nothing else is left.
+    static func cleanTitle(_ raw: String?, app: String) -> String? {
+        func tidy(_ s: String) -> String {
+            s.replacingOccurrences(of: "\u{200E}", with: "").replacingOccurrences(of: "\u{200F}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard var t = raw.map(tidy), !t.isEmpty else { return nil }
+        let name = tidy(app)
+        for sep in [" - ", " — ", " – ", " | ", " · "] {
+            if t.hasSuffix(sep + name) { t = String(t.dropLast(sep.count + name.count)) }
+            if t.hasPrefix(name + sep) { t = String(t.dropFirst(sep.count + name.count)) }
+        }
+        t = tidy(t)
+        return t.isEmpty || t.caseInsensitiveCompare(name) == .orderedSame ? nil : t
+    }
+
+}

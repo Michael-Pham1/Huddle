@@ -104,9 +104,9 @@ let sidebarMax: CGFloat = 360
 /// Sidebar rows show the window's title on a second line only when the sidebar is wider than this.
 let sidebarMinTitles: CGFloat = 160
 /// An icons-only sidebar grows to this width, over the window, while the pointer rests on it.
-/// That's the titles width plus a column for the tab buttons (⏻ × ↗, 18 pt each), so they sit beside the
+/// That's the titles width plus a column for the tab buttons (× and ↗, 18 pt each), so they sit beside the
 /// names and titles instead of over them.
-let tabButtonColumn: CGFloat = 3 * 18 + 6
+let tabButtonColumn: CGFloat = 2 * 18 + 6
 let sidebarExpanded: CGFloat = sidebarMinTitles + tabButtonColumn
 
 /// Space kept free next to a group's window for its tabs (above it, or beside it for a sidebar).

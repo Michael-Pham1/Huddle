@@ -154,11 +154,12 @@ enum Geometry {
     }
 
     /// Whether `region` is mostly hidden by `frames`: any one of them covers more than `share` of it.
-    static func isCovered(_ region: CGRect, by frames: [CGRect], share: CGFloat = 0.3) -> Bool {
+    static func isCovered(_ region: CGRect, by frames: some Sequence<CGRect>, share: CGFloat = 0.3) -> Bool {
         guard region.width > 0, region.height > 0 else { return false }
+        let threshold = region.width * region.height * share
         return frames.contains { f in
             let i = f.intersection(region)
-            return !i.isNull && i.width * i.height > region.width * region.height * share
+            return !i.isNull && i.width * i.height > threshold
         }
     }
 

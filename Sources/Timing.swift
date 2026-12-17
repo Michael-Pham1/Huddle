@@ -18,40 +18,31 @@ enum Timing {
     static let focusSettle: TimeInterval = 0.3
     /// Auto-Hide: the bar shows this long after a switch, so you see it happen.
     static let switchFlash: TimeInterval = 1.2
-    /// A sidebar waits docked for a pair to finish showing at most this long.
-    static let holdDockLimit: TimeInterval = 2
     /// The new tab's window gets this long to come up before the group's other apps hide.
     static let hideOthersDelay: TimeInterval = 0.03
-    /// Between tries to put a just-unhidden app's window in place (`place` tries 15 times).
-    static let placeRetry: TimeInterval = 0.1
-    /// While `place` retries, `handleMissingWindow` leaves the group alone this long.
-    static let placingGrace: TimeInterval = 0.6
     /// A close or quit parked until the switch away from its tab runs anyway after this long.
     static let coveredFallback: TimeInterval = 2
-    /// After the × button closes a window, the tab dims once the app has caught up.
-    static let dimAfterClose: TimeInterval = 0.4
+    /// A switch waits for its window's un-minimize notification (the Genie animation takes 1–2 s); this is
+    /// the backstop in case the app never sends it.
+    static let restoreFallback: TimeInterval = 3
+    /// A shown tab's window or app gone this soon after the app lost the front was closed or quit while in
+    /// front (see `frontLost`). Not a wait: only compared against.
+    static let frontLostRecently: TimeInterval = 1
 
     // Opening an app that isn't open (or has no window)
-    /// How often `waitForWindow` looks for the new window.
-    static let openPoll: TimeInterval = 0.15
     /// Ask again (with activation) when nothing appeared after this long: a running app, or one still launching.
     static let openRetryRunning: TimeInterval = 1.5
     static let openRetryLaunching: TimeInterval = 4
     /// Give up opening after this long; the tab stays dim.
     static let openGiveUp: TimeInterval = 20
-    /// An app this young may not have its first window yet.
+    /// Unlocked time to let an app restore its windows and settle their titles.
     static let launchGrace: TimeInterval = 10
-    /// A member that opened in the background is tucked into the group after this, then retried this often.
-    static let tuckInDelay: TimeInterval = 1
-    static let tuckInRetry: TimeInterval = 0.25
 
     // Windows
     /// Back from another app to a split: after raising the other side, the focused side is activated again.
     static let raisePartnerDelay: TimeInterval = 0.05
-    /// After a window's destroyed or minimized notification, the app gets this long to finish closing it.
-    static let windowGoneDelay: TimeInterval = 0.05
-    /// The active tab's app has had no window for this long: treat it as closed.
-    static let windowlessGrace: TimeInterval = 0.6
+    /// Electron focus can precede creation by 18 ms, while a new window is still being set up.
+    static let newWindowSettle: TimeInterval = 0.05
     /// Move/resize notifications for a split's sides are gathered this long before refitting the pair.
     static let reconcileDebounce: TimeInterval = 0.12
     /// After a drag of a split's side, AX gets this long to catch up before the pair is refitted.
@@ -62,10 +53,9 @@ enum Timing {
     static let frameFixInterval: TimeInterval = 1
     /// After a Space switch, refresh again once the slide has ended.
     static let spaceSettle: TimeInterval = 0.35
-    /// Hidden members' windows are resized to the group's frame again after a layout change.
+    /// Hidden and stacked windows are resized to the group's frame again after a layout change.
     static let resyncHidden: TimeInterval = 0.5
     static let resyncHiddenAfterDrag: TimeInterval = 0.3
-    static let resyncHiddenAfterCreate: TimeInterval = 0.8
     static let resyncHiddenAfterRestore: TimeInterval = 1
 
     // Auto-Hide

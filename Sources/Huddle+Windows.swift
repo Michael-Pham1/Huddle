@@ -8,67 +8,17 @@ import UniformTypeIdentifiers
 extension Huddle {
     // MARK: Live window tracking
 
-    /// Subscribes to the group's on-screen windows (the active tab's, plus the other side of a showing
-    /// split): moved or resized (keep the bar on them), and closed or minimized (react now instead of on
-    /// the next refresh). Windows that left the screen are dropped.
-    func watch(_ g: TabGroup, _ wins: [String: (AXUIElement, pid_t)]) {
-        for (bid, old) in g.watches where wins[bid].map({ !CFEqual($0.0, old.window) }) ?? true {
-            old.stop()
-            g.watches[bid] = nil
-        }
-        for (bid, (w, pid)) in wins where g.watches[bid] == nil {
-            g.watches[bid] = WindowWatch(g, bid: bid, window: w, pid: pid)
-        }
-    }
-
-    /// An on-screen window was just closed (e.g. ⌘W or its red button) or minimized. If the app has no
-    /// window left, switch to the nearest tab right away, like closing a browser tab. The refresh loop
-    /// would get there too, but only after a visible gap.
-    func windowGone(_ g: TabGroup, _ watch: WindowWatch, minimized: Bool) {
-        let bid = watch.bid                 // whose window it was, as of the notification
-        // Let the app finish closing the window before asking it what's left.
-        after(Timing.windowGoneDelay) { [self] in
-            guard groups.contains(where: { $0 === g }), g.watches[bid] === watch, g.shownMembers.contains(bid),
-                  let app = Apps.running(bid), !app.isHidden else { return }
-            watch.stop()
-            g.watches[bid] = nil
-            if let w = g.windows[bid], !AX.isUsable(w) { g.windows[bid] = nil }
-            // Mid-switch, or just launched (splash screens come and go): the normal refresh handles it.
-            guard Date() > suppressUntil, Date() > g.placingUntil, !isLaunching(app) else { refreshAll(); return }
-            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            let wasFront = front.map { $0 == bid || g.shownMembers.contains($0) } ?? false
-            // Minimizing a side of the split ends the split, and the other side fills the frame.
-            if minimized, g.isSplitShowing, AX.mainWindow(pid: app.processIdentifier) == nil,
-               let p = g.partner(of: bid), let pi = g.members.firstIndex(of: p) {
-                g.split = nil
-                g.syncedFrame = nil
-                save()
-                switchTo(g, pi, activate: wasFront)
-                return
-            }
-            // The app has another window (or the one minimized): the normal refresh handles it.
-            guard !AX.hasAnyWindow(pid: app.processIdentifier) else { refreshAll(); return }
-            g.windowlessSince = nil
-            g.windowless.insert(bid)
-            // A side of the split: the other side shows alone at full size until this one reopens. If it was
-            // the side you weren't focused on, the tab you're on stays, now at full size.
-            let next = bid == g.activeBid ? nextAfterClosing(g, g.active) : g.active
-            if let next { switchTo(g, next, activate: wasFront) } else { refreshAll() }
-        }
-    }
-
     /// Called the instant an on-screen window moves or resizes.
-    func windowChanged(_ g: TabGroup, _ bid: String) {
-        guard groups.contains(where: { $0 === g }), Date() > suppressUntil,
-              g.shownMembers.contains(bid), let w = g.watches[bid]?.window, var f = AX.frame(w) else { return }
+    func windowChanged(_ g: TabGroup, _ tab: Tab) {
         // The sidebar is following the window's edge (trackDrags); nothing moves until mouse-up.
-        if g.resizingSidebar { return }
+        guard !g.resizingSidebar, groups.contains(where: { $0 === g }), Date() > suppressUntil,
+              g.shownTabs.contains(tab), let w = tab.window, var f = AX.frame(w) else { return }
         // Don't let the window's top edge go into the tab bar's space. A sidebar's space is left alone
         // while the mouse is down: a window dragged into it squeezes the sidebar on mouse-up instead
         // (see sidebarDragEnded).
         var room = g.room
         if g.placement.isSide, NSEvent.pressedMouseButtons != 0 { room.left = 0; room.right = 0 }
-        let clamped = Screens.clampBelowBar(f, previous: g.slot(bid), room: room)
+        let clamped = Screens.clampBelowBar(f, previous: g.slot(tab), room: room)
         if clamped != f {
             AX.setFrame(w, clamped)
             f = AX.frame(w) ?? clamped
@@ -80,7 +30,7 @@ extension Huddle {
             if NSEvent.pressedMouseButtons == 0 { scheduleReconcile(g) }
             return
         }
-        guard bid == g.activeBid else { return }
+        guard tab == g.activeTab else { return }
         // A docked sidebar while the mouse is down: this may be the first moment of dragging the window's
         // edge, before trackDrags has recognised it. Following the window here pushed the sidebar off the
         // screen's edge until mouse-up. trackDrags and mouse-up (sidebarDragEnded) handle it instead.
@@ -111,21 +61,21 @@ extension Huddle {
         g.reconcileWork = nil
         guard groups.contains(where: { $0 === g }), g.isSplitShowing, let s = g.split, let old = g.pairArea,
               NSEvent.pressedMouseButtons == 0, Date() > suppressUntil else { return }
-        var wins: [String: AXUIElement] = [:], frames: [String: CGRect] = [:]
-        for b in [s.left, s.right] {
+        var wins: [Tab: AXUIElement] = [:], frames: [Tab: CGRect] = [:]
+        for t in [s.left, s.right] {
             // Full screen (green button) or minimized: leave it alone until it's back.
-            guard let a = Apps.running(b), !a.isHidden, let w = window(g, b, pid: a.processIdentifier),
+            guard let a = Apps.running(t.bid), !a.isHidden, let w = t.window,
                   let f = AX.frame(w), !AX.bool(w, "AXFullScreen") else { return }
-            wins[b] = w
-            frames[b] = f
+            wins[t] = w
+            frames[t] = f
         }
         func near(_ a: CGRect, _ b: CGRect) -> Bool {
             abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.maxX - b.maxX) < 1 && abs(a.maxY - b.maxY) < 1
         }
-        let changed = [s.left, s.right].filter { b in g.slot(b).map { !near(frames[b]!, $0) } ?? false }
+        let changed = [s.left, s.right].filter { t in g.slot(t).map { !near(frames[t]!, $0) } ?? false }
         guard !changed.isEmpty else { return }
         // Usually one side changed. If both did, go by the one you're focused on.
-        let p = changed.count == 1 ? changed[0] : (g.activeBid.flatMap { changed.contains($0) ? $0 : nil } ?? changed[0])
+        let p = changed.count == 1 ? changed[0] : (g.activeTab.flatMap { changed.contains($0) ? $0 : nil } ?? changed[0])
         guard let pf = frames[p], let ps = g.slot(p) else { return }
         var f = old
         if abs(pf.width - ps.width) < 1 && abs(pf.height - ps.height) < 1 {
@@ -152,19 +102,22 @@ extension Huddle {
         // Narrower than the two apps allow together: the dragged edge stops where they still fit (the
         // other outer edge stays put), instead of the split ending.
         widenForPair(g, keepRight: p == s.left)
-        if let n = g.split { g.split?.ratio = clampedRatio(g, n) }
+        // Compute first: `g.split?.ratio = …` holds write access to `split` while the right side runs, and
+        // clampedRatio reads it (via layout), which Swift's exclusivity check turns into a crash.
+        if let n = g.split { let r = clampedRatio(g, n); g.split?.ratio = r }
         layoutPair(g, wins)
+        g.syncedFrame = nil   // A divider move can change a stacked window's slot without changing the group's frame.
         save()
         refresh(g)
     }
 
     /// Puts both sides of the showing split in their slots. A side that won't get as narrow as its slot
     /// moves the divider (or ends the split if the two can't fit, and the focused side fills the frame).
-    func layoutPair(_ g: TabGroup, _ wins: [String: AXUIElement]) {
+    func layoutPair(_ g: TabGroup, _ wins: [Tab: AXUIElement]) {
         guard !wins.allSatisfy({ setSlot(g, $0.key, $0.value) }) else { return }
         splitRefused(g)
         if g.isSplitShowing {
-            for (b, w) in wins { setSlot(g, b, w) }
+            for (t, w) in wins { setSlot(g, t, w) }
         } else {
             switchTo(g, g.active, activate: false)
         }
@@ -183,21 +136,41 @@ extension Huddle {
         if mouseDown {
             // Every window frame this frame needs, from one window-server call: the front group's on-screen
             // windows (until its drag is known), and the front app's window (until it's known to be moving).
-            let tracked = groups.filter { g in front.map(g.shownMembers.contains) == true && !g.dragging && !g.resizingSidebar }
-            var wanted = tracked.flatMap(\.shownWIDs)
-            let probing = front != nil && front != me && mouseWasDown && dragProbed == front && !movingWindow
-            if probing, let d = dragApp { wanted.append(d.wid) }
+            var tracked: [TabGroup] = []
+            var wanted: [CGWindowID] = []
+            if let front {
+                for g in groups where !g.dragging && g.shows(front) {
+                    if g.resizingSidebar {
+                        if let start = g.dragStart?.first { followSidebarEdge(g, from: start) }
+                    } else {
+                        tracked.append(g)
+                        wanted.append(contentsOf: g.shownWIDs)
+                    }
+                }
+            }
+            let newProbe = !mouseWasDown || dragProbed != front
+            var probe: (window: AXUIElement, wid: CGWindowID)?
+            if newProbe {
+                dragProbed = front
+                draggedWindow = nil
+                dropWindow = nil
+                movingWindow = false
+                dropGroup?.bar.setDropTarget(nil)
+                dropGroup = nil
+                if front != me, let frontApp, let window = WindowChoice.focused(in: frontApp), let wid = AX.windowID(window) {
+                    probe = (window, wid)
+                }
+            }
+            if let wid = probe?.wid ?? (movingWindow ? nil : draggedWindow?.wid), !wanted.contains(wid) {
+                wanted.append(wid)
+            }
             let frames = Screens.liveBounds(wanted)
+            if let probe, let live = frames[probe.wid] {
+                draggedWindow = (probe.window, probe.wid, live)
+            }
             // 1. A separate window can't stay perfectly glued to another app's window mid-drag,
             //    so a group's bar disappears while its window is moved/resized.
-            for g in groups where front.map(g.shownMembers.contains) == true {
-                // Resizing the sidebar follows the pointer alone (below), and a drag already noticed has
-                // nothing more to learn until mouse-up: neither needs the windows' frames again.
-                if g.resizingSidebar, let s0 = g.dragStart?.first {
-                    followSidebarEdge(g, from: s0)
-                    continue
-                }
-                if g.dragging { continue }
+            for g in tracked {
                 // Each window on its own: dragging the edge between a split's two windows changes one of
                 // them but not the area they cover together.
                 let live = g.shownWIDs.compactMap { frames[$0] }
@@ -217,29 +190,22 @@ extension Huddle {
                     g.bar.setDragHidden(true, animated: false)
                 }
             }
-            // 2. Dragging any window over another group's tab bar offers to add it there.
-            guard let frontApp, let fb = front, fb != me else { return }
-            if !mouseWasDown || dragProbed != fb {
-                dragProbed = fb
-                if let w = AX.mainWindow(pid: frontApp.processIdentifier), let wid = AX.windowID(w),
-                   let live = Screens.liveBounds(wid) {
-                    dragApp = (fb, wid, live)
-                } else {
-                    dragApp = nil
+            // 2. Offer the exact focused window that moved, once its move has been confirmed.
+            if !newProbe, let d = draggedWindow, !movingWindow, let live = frames[d.wid],
+               live.origin != d.start.origin, live.size == d.start.size, let frontApp, let bid = front {
+                movingWindow = true
+                if AX.acceptsTab(d.window, hidden: frontApp.isHidden) {
+                    dropWindow = WindowChoice(app: frontApp, bid: bid, window: d.window, wid: d.wid)
                 }
-                movingWindow = false
-            } else if let d = dragApp, !movingWindow, let live = frames[d.wid],
-                      live.origin != d.start.origin, live.size == d.start.size {
-                movingWindow = true          // the window itself is moving (not being resized)
             }
-            if movingWindow, let d = dragApp { updateDropTarget(for: d.bid) }
+            if let dropWindow { updateDropTarget(for: dropWindow) }
         } else if mouseWasDown {
-            if let g = dropGroup, let d = dragApp {
-                g.bar.setDropTarget(nil)
-                dropGroup = nil
-                add(d.bid, to: g)
-            }
-            dragApp = nil
+            let target = dropGroup
+            let choice = dropWindow
+            target?.bar.setDropTarget(nil)
+            dropGroup = nil
+            dropWindow = nil
+            draggedWindow = nil
             dragProbed = nil
             movingWindow = false
             for g in groups {
@@ -269,11 +235,12 @@ extension Huddle {
                     g.liveUntil = Date().addingTimeInterval(Timing.liveFrameAfterDrag)     // AX can lag behind for a moment
                     if let live = Self.liveUnion(g.shownWIDs) { g.bar.position(for: live, g) }
                 }
-                if let b = g.activeBid { windowChanged(g, b) }   // apply the "stay below the tabs" rule to the final frame
+                if let t = g.activeTab { windowChanged(g, t) }   // apply the "stay below the tabs" rule to the final frame
                 refreshAll()
                 if wasHidden { showAfterDrag(g) }
             }
-            after(Timing.resyncHiddenAfterDrag) { self.syncHiddenFrames() }
+            after(Timing.resyncHiddenAfterDrag) { self.syncPutAwayFrames() }
+            if let target, let choice { add(choice, to: target) }
         }
     }
 
@@ -298,11 +265,11 @@ extension Huddle {
     /// - its edge next to the sidebar was dragged: the sidebar's outer edge stays put and its width is
     ///   the gap left over;
     /// - it was moved toward the sidebar's screen edge: the sidebar squeezes into the room that's left.
-    /// Below 110 pt the sidebar snaps to icons only (52 pt); past 360 pt it snaps back to 360. The window's
-    /// edge moves to match. Returns true if it set the window's frame.
+    /// The sidebar snaps to 52 or 160 pt. The window's edge moves to match.
+    /// Returns true if it changed the width or frame.
     func sidebarDragEnded(_ g: TabGroup, from s: CGRect) -> Bool {
-        guard let bid = g.activeBid, let a = Apps.running(bid), !a.isHidden,
-              let w = window(g, bid, pid: a.processIdentifier), let cur = AX.frame(w),
+        guard let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
+              let w = tab.window, let cur = AX.frame(w),
               let v = Screens.visibleAX(for: cur) else { return false }
         let left = g.placement == .left
         let oldW = g.sidebarWidth
@@ -333,16 +300,17 @@ extension Huddle {
         return changed || newW != oldW
     }
 
-    func updateDropTarget(for bid: String) {
+    func updateDropTarget(for choice: WindowChoice) {
+        let source = tab(for: choice.wid)?.group
         let mouse = NSEvent.mouseLocation
         var hit: TabGroup?
-        for g in groups where !g.members.contains(bid) && g.bar.isVisible && g.bar.isOnActiveSpace {
+        for g in groups where g !== source && g.bar.isVisible && g.bar.isOnActiveSpace {
             if g.autoHides { g.revealUntil = Date().addingTimeInterval(Timing.dropTargetReveal) }   // show hidden bars as targets
             if g.bar.dropZone().contains(mouse) { hit = g; break }
         }
         guard hit !== dropGroup else { return }
         dropGroup?.bar.setDropTarget(nil)
-        hit?.bar.setDropTarget(Apps.name(bid))
+        hit?.bar.setDropTarget(choice.title)
         dropGroup = hit
     }
 
