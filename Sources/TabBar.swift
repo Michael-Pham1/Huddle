@@ -88,6 +88,8 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         return l
     }
     private var lastWindowFrame: CGRect?
+    /// Whether the tab views were built as sidebar rows (nil before the first build).
+    private var viewsVertical: Bool?
     /// The Space Huddle last put the panel on (nil once it's ordered out).
     var space: UInt64?
     /// The width the sidebar shows at: its own, or wider while expanded on hover.
@@ -309,7 +311,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }
 
     private func reconcileViews(_ g: TabGroup, oldKey: LayoutKey?) {
-        let changedOrientation = oldKey.map { $0.placement.isSide != vertical } ?? false
+        // Compared with the views themselves, not the old key: Tab Location clears the key (`invalidate`),
+        // and the sidebar's rows (and its hidden name) used to stay on the top bar after a switch.
+        let changedOrientation = viewsVertical.map { $0 != vertical } ?? false
+        viewsVertical = vertical
         if changedOrientation {
             tabViews.forEach { $0.removeFromSuperview() }
             tabViews.removeAll()
