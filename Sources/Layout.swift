@@ -282,3 +282,149 @@ struct BarFrame: Equatable {
         return BarFrame(panel: panel, overlay: false, radius: 12, glassShown: shown, glassHidden: shown)
     }
 }
+
+/// Where everything in a sidebar goes, inside the part of the panel it shows in (container coordinates, y up):
+/// the group's name (if it has one), a row per tab, "Add Window", then at the bottom the group switcher and
+/// the width buttons, each a row with a small header when names show, or stacked in the icons-only strip.
+struct SidebarLayout: Equatable {
+    /// Room above and below the switcher, with its line halfway.
+    static let switcherPad: CGFloat = 17
+    /// The "Groups" and "Tab Size" headers over the button rows.
+    static let headerHeight: CGFloat = 15
+    /// The width and switcher buttons, and the space between them.
+    static let buttonSize: CGFloat = 28
+    static let buttonGap: CGFloat = 2
+    /// Rows stop 8 pt short of the window's edge, so its resize zone can't take their clicks.
+    static let toWindow: CGFloat = 8
+    static let toOuter: CGFloat = 6
+
+    /// Between two rows.
+    var gap: CGFloat = 2
+    /// Too narrow for names: icons only, each row the size it has in the icons-only strip.
+    var iconOnly = false
+    /// Expanded on hover: the icons-only strip's row width, which the rows keep their icons in (0 otherwise).
+    var iconStrip: CGFloat = 0
+    /// Wide enough for window titles under the app names.
+    var showsSubtitles = false
+    var rowX: CGFloat = 0
+    var rowW: CGFloat = 0
+    var rowH: CGFloat = 40
+    /// The first row's top edge.
+    var tabsTop: CGFloat = 0
+    /// The group's name; nil when it's hidden (no name, icons only).
+    var name: CGRect?
+    /// Expanded on hover: the line between "Add Window" and the name, which moves below the rows.
+    var nameDivider: CGRect?
+    /// "Add Window", as tall as a row.
+    var add = CGRect.zero
+    var sizeButtons: [CGRect] = []
+    /// Nil in the icons-only strip (no headers there), or with no switcher for the groups header.
+    var sizeHeader: CGRect?
+    var groupsHeader: CGRect?
+    var switcher: [CGRect] = []
+    /// The lines above and below the switcher; nil without a switcher.
+    var switcherDivider: CGRect?
+    var sizeDivider: CGRect?
+
+    /// The row for tab `i`.
+    func slot(_ i: Int) -> CGRect {
+        CGRect(x: rowX, y: tabsTop - CGFloat(i + 1) * rowH - CGFloat(i) * gap, width: rowW, height: rowH)
+    }
+
+    /// - Parameters:
+    ///   - area: the part of the panel the sidebar shows in (its shown width, at the panel's outer edge).
+    ///   - expanding: laid out wide for hover-expand, over the window.
+    static func compute(area a: CGRect, placement: TabPlacement, tabCount: Int, hasName: Bool, expanding: Bool,
+                        switcherCount: Int, sizeButtonCount: Int, gap: CGFloat) -> SidebarLayout {
+        var l = SidebarLayout()
+        l.gap = gap
+        let iconOnly = a.width < sidebarMinNamed
+        l.iconOnly = iconOnly
+        l.showsSubtitles = a.width >= sidebarMinTitles
+        l.rowX = a.minX + (placement == .left ? toOuter : toWindow)
+        l.rowW = max(20, a.width - toOuter - toWindow)
+        // Expanded on hover, the rows keep the icons-only strip's spots and sizes and just grow sideways:
+        // no group name pushing them down, icons where they were.
+        l.iconStrip = expanding ? sidebarIconsOnly - toOuter - toWindow : 0
+        var y = a.maxY - 8
+        if hasName, !iconOnly, !expanding {
+            let h: CGFloat = 28
+            l.name = CGRect(x: l.rowX, y: y - h, width: l.rowW, height: h)
+            y -= h + 4
+        }
+        let n = CGFloat(tabCount)
+        // "Add Window" is as tall as an app row, so its hover fill is the same squarish shape.
+        var addH: CGFloat = 40
+        var h: CGFloat = 40
+        // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
+        // expanded, so the rows don't move), side by side otherwise.
+        let bs = buttonSize, bGap = buttonGap
+        let stacked = iconOnly || expanding
+        let nb = CGFloat(sizeButtonCount)
+        // Side by side, each row of buttons has a small header over it ("Groups", "Tab Size"). The stacked
+        // height reserved while expanded already has room for them.
+        let hh = headerHeight
+        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs + hh
+        // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
+        let ns = CGFloat(switcherCount)
+        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs + hh) + 2 * switcherPad
+        let footer = sizeH + 8 + switcherH
+        // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
+        let avail = y - 8 - addH - gap - footer
+        if n > 0, n * (h + gap) > avail { h = max(30, floor(avail / n - gap)) }
+        l.rowH = h
+        addH = h
+        // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
+        // outer edge, instead of stretching into a wide rectangle while the sidebar is dragged wider or
+        // narrower.
+        if iconOnly {
+            let w = min(l.rowW, sidebarIconsOnly - toOuter - toWindow)
+            if placement == .right { l.rowX += l.rowW - w }
+            l.rowW = w
+        }
+        l.tabsTop = y
+        let rowX = l.rowX, rowW = l.rowW
+        let plusY = y - n * (h + gap) - addH
+        l.add = CGRect(x: rowX, y: plusY, width: rowW, height: addH)
+        // Expanded on hover: the group's name goes under the last row, below a thin line, so the rows above
+        // stay where they are in the strip.
+        if expanding && !iconOnly && hasName {
+            let nh: CGFloat = 28
+            l.nameDivider = CGRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
+            l.name = CGRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
+        }
+        let k = nb
+        let rowLeft = iconOnly ? rowX + (rowW - bs) / 2 : rowX + (rowW - k * bs - (k - 1) * bGap) / 2
+        l.sizeButtons = (0..<sizeButtonCount).map { i in
+            iconOnly
+                ? CGRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
+                : CGRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
+        }
+        // Headers over the rows of buttons, lined up with the dividers. None in the icons-only strip.
+        let headerX = (rowX + 6).rounded(), headerW = max(0, rowW - 12)
+        if !iconOnly { l.sizeHeader = CGRect(x: headerX, y: a.minY + 8 + bs + 1, width: headerW, height: hh - 2) }
+        // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
+        // between them.
+        if switcherCount > 0 {
+            let sizeTop = a.minY + 8 + (iconOnly ? k * bs + (k - 1) * bGap : bs + hh)
+            let base = sizeTop + switcherPad
+            let m = ns
+            // A row that doesn't fit gets smaller buttons.
+            let sb = iconOnly ? bs : min(bs, floor((rowW - (m - 1) * bGap) / m))
+            let left = iconOnly ? rowX + (rowW - sb) / 2 : rowX + (rowW - m * sb - (m - 1) * bGap) / 2
+            l.switcher = (0..<switcherCount).map { i in
+                iconOnly
+                    ? CGRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
+                    : CGRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
+            }
+            if !iconOnly { l.groupsHeader = CGRect(x: headerX, y: base + sb + 1, width: headerW, height: hh - 2) }
+            let top = iconOnly ? base + m * (sb + bGap) - bGap : base + sb + hh
+            let lw = iconOnly ? sb - 8 : max(0, rowW - 12)
+            let lx = (rowX + (rowW - lw) / 2).rounded()
+            let mid = (switcherPad / 2).rounded(.down)
+            l.switcherDivider = CGRect(x: lx, y: top + mid, width: lw, height: 1)
+            l.sizeDivider = CGRect(x: lx, y: sizeTop + mid, width: lw, height: 1)
+        }
+        return l
+    }
+}
