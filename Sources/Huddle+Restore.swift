@@ -193,7 +193,7 @@ extension Huddle {
             }
             for (g, tab) in bound where !tab.minimized && g.opening == nil && g.presentation == nil &&
                 (g.activeTab == tab || g.partner(of: tab) == g.activeTab && g.isSplitShowing) {
-                if shown.insert(g.id).inserted { switchTo(g, g.active, activate: false) }
+                if shown.insert(g.id).inserted { switchTo(g, g.activeIndex, activate: false) }
             }
             if !bound.isEmpty { putAway(bid, app: app) }
         }

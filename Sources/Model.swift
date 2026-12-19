@@ -1,9 +1,5 @@
 import AppKit
-import QuartzCore
 import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 // MARK: - Group model
 
@@ -82,6 +78,7 @@ final class TabGroup {
     var tabs: [Tab] { didSet {
         cachedBids = nil
         cachedAppPositions = nil
+        if activeTab == nil { activeTab = tabs.first }   // an empty group selects its first tab
         Huddle.shared.tabsChanged()
     } }
     private var cachedAppPositions: [WindowTabs.AppPosition]?
@@ -97,7 +94,11 @@ final class TabGroup {
         if !placement.isSide, appPositions[i].count > 1, let title = tab.shownTitle { return title }
         return appName ?? Apps.name(tab.bid)
     }
-    var active: Int
+    /// The selected tab, by identity: inserting or reordering tabs can't shift it. Only `detachTabs`
+    /// removes tabs, and it picks the next one. Nil only while the group has no tabs.
+    var activeTab: Tab?
+    /// The selected tab's position (0 while the group has no tabs).
+    var activeIndex: Int { activeTab.flatMap { tabs.firstIndex(of: $0) } ?? 0 }
     var frame: CGRect?             // AX coordinates of the shared window frame
     var title: String?             // your name for the group (nil = list the apps)
     var symbol: String?            // its icon in the group switcher: an SF Symbol (nil = its name's first letter)
@@ -129,9 +130,8 @@ final class TabGroup {
     init(id: UUID = UUID(), tabs: [Tab], active: Int = 0) {
         self.id = id
         self.tabs = tabs
-        self.active = active
+        activeTab = tabs.indices.contains(active) ? tabs[active] : nil
     }
-    var activeTab: Tab? { tabs.indices.contains(active) ? tabs[active] : nil }
     private var cachedBids: [String]?
     /// The apps with a tab here, each once, in tab order.
     var bids: [String] {
@@ -174,6 +174,21 @@ final class TabGroup {
         return activeTab?.bid == bid
     }
     func partner(of t: Tab) -> Tab? { split?.partner(of: t) }
+    /// `bid`'s tab among `candidates`, preferring the active tab.
+    func shownTab(of bid: String, among candidates: [Tab]) -> Tab? {
+        if let a = activeTab, a.bid == bid, candidates.contains(a) { return a }
+        return candidates.first { $0.bid == bid }
+    }
+    /// Ends the in-flight tab switch.
+    func endPresentation() {
+        presentation = nil
+        holdDock = false
+    }
+    /// Ends the split; the put-away windows resync to the new slots.
+    func endSplit() {
+        split = nil
+        syncedFrame = nil
+    }
     var splitWindows: [Tab: AXUIElement] {
         guard let split, let left = split.left.window, let right = split.right.window else { return [:] }
         return [split.left: left, split.right: right]
@@ -207,10 +222,8 @@ final class TabGroup {
         guard let s = split else { return }
         guard s.left != s.right, tabs.contains(s.left), let ri = tabs.firstIndex(of: s.right) else { split = nil; return }
         guard tabs.firstIndex(of: s.left)! + 1 != ri else { return }
-        let focused = activeTab
         tabs.remove(at: ri)
         tabs.insert(s.right, at: tabs.firstIndex(of: s.left)! + 1)
-        if let focused, let i = tabs.firstIndex(of: focused) { active = i }
     }
 
 }

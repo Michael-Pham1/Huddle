@@ -1,9 +1,5 @@
 import AppKit
-import QuartzCore
 import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 extension Huddle {
     // MARK: Live window tracking
@@ -119,7 +115,7 @@ extension Huddle {
         if g.isSplitShowing {
             for (t, w) in wins { setSlot(g, t, w) }
         } else {
-            switchTo(g, g.active, activate: false)
+            switchTo(g, g.activeIndex, activate: false)
         }
     }
 

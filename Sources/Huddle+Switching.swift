@@ -1,9 +1,5 @@
 import AppKit
-import QuartzCore
 import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 extension Huddle {
     // MARK: Switching tabs
@@ -14,12 +10,11 @@ extension Huddle {
         updateNativeSelection(for: tab)
         guard let index = g.tabs.firstIndex(of: tab) else { return }
         if let pending = g.presentation, pending.tab != g.tabs[index] {
-            g.presentation = nil
-            g.holdDock = false
+            g.endPresentation()
         }
         if g.opening != nil { g.pendingOpen = nil; g.bar.update(g) }   // a new switch cancels a pending open
         // The other side of the split that's showing is already on screen: only the focus moves.
-        if index != g.active, g.isSplitShowing, let cur = g.activeTab, g.partner(of: cur) == tab,
+        if tab != g.activeTab, g.isSplitShowing, let cur = g.activeTab, g.partner(of: cur) == tab,
            let app = Apps.running(tab.bid), !app.isHidden, tab.window != nil {
             focusSide(g, index, app, activate: activate)
             return
@@ -36,7 +31,7 @@ extension Huddle {
         let tab = g.tabs[index]
         let sameApp = g.activeTab?.bid == tab.bid
         let needsActivation = activate && !app.isActive
-        g.active = index
+        g.activeTab = tab
         if !sameApp || needsActivation {
             suppressUntil = Date().addingTimeInterval(Timing.focusSettle)
             switchTarget = tab
@@ -64,7 +59,7 @@ extension Huddle {
         let tab = g.tabs[index]
         let home = activate ? space(of: g) : nil
         let wasDocked = g.docked
-        g.active = index
+        g.activeTab = tab
         g.revealUntil = Date().addingTimeInterval(Timing.switchFlash)
         suppressUntil = Date().addingTimeInterval(Timing.switchSettle)
         switchTarget = tab
@@ -133,9 +128,8 @@ extension Huddle {
 
     private func cancelPresentation(_ g: TabGroup, _ transition: TabPresentation) {
         guard g.presentation === transition else { return }
-        g.presentation = nil
-        g.holdDock = false
-        if let previous = transition.previous, let i = g.tabs.firstIndex(of: previous) { g.active = i }
+        g.endPresentation()
+        if let previous = transition.previous, g.tabs.contains(previous) { g.activeTab = previous }
         SplitCurtain.shared.windowsInPlace()
         refreshAll()
     }
@@ -282,8 +276,7 @@ extension Huddle {
             for bid in bids {
                 if let app = Apps.running(bid) { self.putAway(bid, app: app) }
             }
-            g.presentation = nil
-            g.holdDock = false
+            g.endPresentation()
             SplitCurtain.shared.windowsInPlace()
             self.refreshAll()
             self.save()
@@ -315,7 +308,7 @@ extension Huddle {
                 if !app.isHidden { app.hide() }
                 return
             case .stack:
-                if !beforeUnhide, !t.minimized, let shown = local.first(where: { $0 == g.activeTab }) ?? local.first {
+                if !beforeUnhide, !t.minimized, let shown = g.shownTab(of: bid, among: local) {
                     stack(t, behind: shown, in: g)
                 }
             case .minimize:
@@ -341,8 +334,7 @@ extension Huddle {
         // The other side grows to full size first, then the action runs behind it.
         if let p = g.partner(of: tab) {
             let shownSide = g.isSplitShowing
-            g.split = nil
-            g.syncedFrame = nil
+            g.endSplit()
             if shownSide, !excluding.contains(p), let pi = g.tabs.firstIndex(of: p) {
                 whenCovered[tab] = action
                 switchTo(g, pi, activate: activate)
@@ -407,7 +399,7 @@ extension Huddle {
     /// Goes to a group: its current tab, on its own Space.
     func goTo(_ g: TabGroup) {
         lastGroup = g.id
-        switchTo(g, g.active, activate: true)
+        switchTo(g, g.activeIndex, activate: true)
     }
 
     /// ⌘⇧J / ⌘⇧K: the previous or next group, in the menu's order. From an app outside every group, the
@@ -428,6 +420,6 @@ extension Huddle {
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               let g = focusedGroup(of: front), g.tabs.count > 1 else { return }
         let n = g.tabs.count
-        switchTo(g, ((g.active + step) % n + n) % n, activate: true)
+        switchTo(g, ((g.activeIndex + step) % n + n) % n, activate: true)
     }
 }

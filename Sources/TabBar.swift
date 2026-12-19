@@ -1,13 +1,8 @@
 import AppKit
-import QuartzCore
-import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 // MARK: - Tab bar (a glass strip that sits on top of the group's window)
 
-final class TabBar: NSPanel, NSTextFieldDelegate {
+final class TabBar: NSPanel {
     weak var group: TabGroup?
 
     /// When the layout changes, reuse each view whose tab is still here.
@@ -24,11 +19,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var pairLive = false             // both sides are on screen
     private var background: NSView              // the glass (or solid color); it can slide within the panel (Auto-Hide → Slide)
     private let root = BarContent()              // the panel's content: clear, holds the glass
-    private let container: BarContent
+    let container: BarContent
     private let highlight = FillView()
     private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
     private let pill = SeamPill()            // the split's swap and unsplit buttons, on the seam (see updatePill)
-    private var nameView: TabView?
+    var nameView: TabView?
     private var tabViews: [TabView] = []
     private var plusView: TabView?
     private var tabsStartX: CGFloat = 0
@@ -37,12 +32,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     // Sidebar (vertical) layout
     private(set) var placement: TabPlacement = .top
     private(set) var sideWidth: CGFloat = 200
-    private var vertical: Bool { placement.isSide }
-    private var rowX: CGFloat = 0, rowW: CGFloat = 0
-    private var rowH: CGFloat = 40
-    private var tabsTop: CGFloat = 0           // the first row's top edge (container coordinates, y up)
+    var vertical: Bool { placement.isSide }
+    private var side = SidebarLayout()         // the last sidebar layout: rows for slotFrame and tab drags
     private var overlayMode = false
-    private var dropOverlay: FillView?
+    var dropOverlay: FillView?                 // see TabBar+Drop.swift
     /// Where the glass sits in the panel when the bar shows, and where it slides to when it hides (just
     /// outside the panel, which clips it: off the window's top edge, or off its side for a sidebar card).
     /// A faint line on the window's edge while a floating sidebar is hidden, so you know it's there.
@@ -51,12 +44,12 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var glassHidden = NSRect.zero
     /// Hover to expand (see HoverExpander): the icons-only strip it watches, and the expander.
     private let hoverZone = HoverZone()
-    private lazy var expander = makeExpander()
+    lazy var expander = makeExpander()
     /// Laid out wide for hover-expand, over the window.
     private var expanding: Bool { expander.isOut }
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
-    private var nameField: NSTextField?      // renaming the group in place, over its name
-    private let nameBox = FillView()         // the field's rounded background, with room around the text
+    var nameField: NSTextField?              // renaming the group in place, over its name (TabBar+Rename.swift)
+    let nameBox = FillView()                 // the field's rounded background, with room around the text
     /// At the sidebar's bottom: switch between icons only and names with window titles.
     private let sizeButtons = [
         SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
@@ -73,13 +66,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }
     private var switcherItems: [SwitcherItem] = []
     private let switcherDivider = FillView()
-    /// Sidebar: room above and below the switcher, with its line halfway.
-    private let switcherPad: CGFloat = 17
     private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
     /// Sidebar with names showing (wide, or expanded on hover): what the two button rows at the bottom are.
     private let groupsHeader = TabBar.footerHeader("Groups")
     private let sizeHeader = TabBar.footerHeader("Tab Size")
-    private static let footerHeaderH: CGFloat = 15
     private static func footerHeader(_ text: String) -> NSTextField {
         let l = NSTextField(labelWithString: text)
         l.font = .systemFont(ofSize: 10, weight: .semibold)
@@ -332,7 +322,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             } else {
                 let n = TabView(kind: .name, vertical: vertical, state: state)
                 n.onClick = { [weak g] in if let g { Huddle.shared.rename(g) } }
-                n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.active) } ?? NSMenu() }
+                n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.activeIndex) } ?? NSMenu() }
                 container.addSubview(n)
                 nameView = n
             }
@@ -494,13 +484,13 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     private func slotFrame(_ i: Int) -> NSRect {
         if vertical {
-            return NSRect(x: rowX, y: tabsTop - CGFloat(i + 1) * rowH - CGFloat(i) * gap, width: rowW, height: rowH)
+            return side.slot(i)
         }
         let h = barHeight - 6
         return NSRect(x: tabsStartX + CGFloat(i) * (tabW + gap), y: container.bounds.height - barHeight + 3, width: tabW, height: h)
     }
 
-    private func layoutTabs(updateHighlight: Bool = true) {
+    func layoutTabs(updateHighlight: Bool = true) {
         container.frame = background.bounds
         if !vertical {
             sizeButtons.forEach { $0.isHidden = true }
@@ -581,125 +571,50 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     /// The part of the panel the sidebar shows in: `sideWidth` wide, at the panel's outer edge. The rest
     /// of the panel is behind the window.
-    private func sideArea() -> NSRect {
+    func sideArea() -> NSRect {
         let b = container.bounds
         let w = min(shownWidth, b.width)
         return NSRect(x: placement == .right ? b.width - w : 0, y: 0, width: w, height: b.height)
     }
 
-    /// Sidebar: the group's name (if it has one), then a row per tab, then "Add Window".
+    /// Sidebar: the group's name (if it has one), then a row per tab, then "Add Window" (see SidebarLayout).
     private func layoutVertical() {
-        let a = sideArea()
-        let iconOnly = a.width < sidebarMinNamed
-        // Rows stop 8 pt short of the window's edge, so its resize zone can't take their clicks.
-        let toWindow: CGFloat = 8, toOuter: CGFloat = 6
-        rowX = a.minX + (placement == .left ? toOuter : toWindow)
-        rowW = max(20, a.width - toOuter - toWindow)
-        // Expanded on hover, the rows keep the icons-only strip's spots and sizes and just grow sideways:
-        // no group name pushing them down, icons where they were.
-        let strip = expanding ? sidebarIconsOnly - toOuter - toWindow : 0
-        var y = a.maxY - 8
+        let l = SidebarLayout.compute(area: sideArea(), placement: placement, tabCount: tabViews.count,
+                                      hasName: nameView != nil, expanding: expanding, switcherCount: switchButtons.count,
+                                      sizeButtonCount: sizeButtons.count, gap: gap)
+        side = l
         if let nameView {
-            nameView.isHidden = iconOnly || expanding
-            if !iconOnly && !expanding {
-                let h: CGFloat = 28
-                nameView.frame = NSRect(x: rowX, y: y - h, width: rowW, height: h)
-                y -= h + 4
-            }
+            nameView.isHidden = l.name == nil
+            if let r = l.name { nameView.frame = r }
         }
-        let n = CGFloat(tabViews.count)
-        // "Add Window" is as tall as an app row, so its hover fill is the same squarish shape.
-        var addH: CGFloat = 40
-        var h: CGFloat = 40
-        // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
-        // expanded, so the rows don't move), side by side otherwise.
-        let bs: CGFloat = 28, bGap: CGFloat = 2
-        let stacked = iconOnly || expanding
-        let nb = CGFloat(sizeButtons.count)
-        // Side by side, each row of buttons has a small header over it ("Groups", "Tab Size"). The stacked
-        // height reserved while expanded already has room for them.
-        let hh = Self.footerHeaderH
-        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs + hh
-        // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
-        let ns = CGFloat(switchButtons.count)
-        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs + hh) + 2 * switcherPad
-        let footer = sizeH + 8 + switcherH
-        // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
-        let avail = y - 8 - addH - gap - footer
-        if n > 0, n * (h + gap) > avail { h = max(30, floor(avail / n - gap)) }
-        rowH = h
-        addH = h
-        // Icons only: each row (and the highlight) keeps the size it has in the icons-only strip, at the
-        // outer edge, instead of stretching into a wide rectangle while the sidebar is dragged wider or
-        // narrower.
-        if iconOnly {
-            let w = min(rowW, sidebarIconsOnly - toOuter - toWindow)
-            if placement == .right { rowX += rowW - w }
-            rowW = w
-        }
-        tabsTop = y
         for (i, t) in tabViews.enumerated() {
-            t.iconOnly = iconOnly
-            t.iconStrip = strip
-            t.showsSubtitle = a.width >= sidebarMinTitles
+            t.iconOnly = l.iconOnly
+            t.iconStrip = l.iconStrip
+            t.showsSubtitle = l.showsSubtitles
             if t !== draggingTab { t.frame = slotFrame(i) }
         }
-        plusView?.iconOnly = iconOnly
-        plusView?.iconStrip = strip
-        let plusY = y - n * (h + gap) - addH
-        plusView?.frame = NSRect(x: rowX, y: plusY, width: rowW, height: addH)
-        // Expanded on hover: the group's name goes under the last row, below a thin line, so the rows above
-        // stay where they are in the strip.
-        let nameBelow = expanding && !iconOnly && nameView != nil
-        nameDivider.isHidden = !nameBelow
-        if nameBelow, let nameView {
-            let nh: CGFloat = 28
-            nameDivider.frame = NSRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
-            nameView.isHidden = false
-            nameView.frame = NSRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
-        }
+        plusView?.iconOnly = l.iconOnly
+        plusView?.iconStrip = l.iconStrip
+        plusView?.frame = l.add
+        nameDivider.isHidden = l.nameDivider == nil
+        if let r = l.nameDivider { nameDivider.frame = r }
         if let nameField {
             if let nameView, !nameView.isHidden { placeNameField(nameField, over: nameView) } else { endRename(save: true) }
         }
         let current = sideWidth < sidebarMinTitles ? 0 : 1
-        let vertical = iconOnly
-        let k = CGFloat(sizeButtons.count)
-        let rowLeft = vertical ? rowX + (rowW - bs) / 2 : rowX + (rowW - k * bs - (k - 1) * bGap) / 2
         for (i, b) in sizeButtons.enumerated() {
             b.isHidden = false
             b.selected = i == current
-            b.frame = vertical
-                ? NSRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
-                : NSRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
+            b.frame = l.sizeButtons[i]
         }
-        // Headers over the rows of buttons, lined up with the dividers. None in the icons-only strip.
-        let headerX = (rowX + 6).rounded(), headerW = max(0, rowW - 12)
-        sizeHeader.isHidden = vertical
-        groupsHeader.isHidden = vertical || switchButtons.isEmpty
-        if !vertical { sizeHeader.frame = NSRect(x: headerX, y: a.minY + 8 + bs + 1, width: headerW, height: hh - 2) }
-        // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
-        // between them.
-        sizeDivider.isHidden = switchButtons.isEmpty
-        if !switchButtons.isEmpty {
-            let sizeTop = a.minY + 8 + (vertical ? k * bs + (k - 1) * bGap : bs + hh)
-            let base = sizeTop + switcherPad
-            let m = CGFloat(switchButtons.count)
-            // A row that doesn't fit gets smaller buttons.
-            let sb = vertical ? bs : min(bs, floor((rowW - (m - 1) * bGap) / m))
-            let left = vertical ? rowX + (rowW - sb) / 2 : rowX + (rowW - m * sb - (m - 1) * bGap) / 2
-            for (i, b) in switchButtons.enumerated() {
-                b.frame = vertical
-                    ? NSRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
-                    : NSRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
-            }
-            if !vertical { groupsHeader.frame = NSRect(x: headerX, y: base + sb + 1, width: headerW, height: hh - 2) }
-            let top = vertical ? base + m * (sb + bGap) - bGap : base + sb + hh
-            let lw = vertical ? sb - 8 : max(0, rowW - 12)
-            let lx = (rowX + (rowW - lw) / 2).rounded()
-            let mid = (switcherPad / 2).rounded(.down)
-            switcherDivider.frame = NSRect(x: lx, y: top + mid, width: lw, height: 1)
-            sizeDivider.frame = NSRect(x: lx, y: sizeTop + mid, width: lw, height: 1)
-        }
+        sizeHeader.isHidden = l.sizeHeader == nil
+        if let r = l.sizeHeader { sizeHeader.frame = r }
+        groupsHeader.isHidden = l.groupsHeader == nil
+        if let r = l.groupsHeader { groupsHeader.frame = r }
+        sizeDivider.isHidden = l.sizeDivider == nil
+        if let r = l.sizeDivider { sizeDivider.frame = r }
+        if let r = l.switcherDivider { switcherDivider.frame = r }
+        for (b, r) in zip(switchButtons, l.switcher) { b.frame = r }
     }
 
     private func layoutHorizontal() {
@@ -781,7 +696,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             let last = tabViews.count - 1
             let minY = slotFrame(last).minY, maxY = slotFrame(0).minY
             t.frame.origin.y = min(max(q.y - dragOffsetY, minY), maxY)
-            target = Int(((tabsTop - t.frame.maxY) / (rowH + gap)).rounded())
+            target = Int(((side.tabsTop - t.frame.maxY) / (side.rowH + gap)).rounded())
         } else {
             let stripMid = container.bounds.height - barHeight / 2
             dragOff = abs(q.y - stripMid) > barHeight * 1.4
@@ -824,63 +739,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 t.animator().frame = slotFrame(dragFrom)
             }
             placeHighlight(animated: true)
-        }
-    }
-
-    // MARK: Drop target (dragging another app's window onto this bar)
-
-    private func dropRect() -> NSRect {
-        if vertical { return sideArea().insetBy(dx: 4, dy: 4) }
-        return NSRect(x: 3, y: container.bounds.height - barHeight + 2, width: container.bounds.width - 6, height: barHeight - 4)
-    }
-
-    /// Where a window dragged over this bar offers to join the group (screen coordinates): the tab strip,
-    /// or the whole sidebar.
-    func dropZone() -> NSRect {
-        let f = frame
-        if vertical {
-            let w = min(sideWidth, f.width)
-            return NSRect(x: placement == .right ? f.maxX - w : f.minX, y: f.minY, width: w, height: f.height)
-        }
-        return NSRect(x: f.minX, y: f.maxY - barHeight - 10, width: f.width, height: barHeight + 20)
-    }
-
-    /// The drop overlay's label: one line on the top bar; "Add" over the app's name in a sidebar, or
-    /// just a + with icons only.
-    private func layoutDropLabel(_ o: FillView) {
-        guard let l = o.subviews.first as? NSTextField else { return }
-        let lh = l.intrinsicContentSize.height
-        l.frame = NSRect(x: 4, y: (o.bounds.height - lh) / 2, width: max(0, o.bounds.width - 8), height: lh)
-    }
-
-    func setDropTarget(_ appName: String?) {
-        if let appName {
-            expander.collapse()
-            if dropOverlay == nil {
-                let o = FillView()
-                o.color = NSColor.controlAccentColor.withAlphaComponent(0.22)
-                o.borderColor = .controlAccentColor
-                let l = NSTextField(wrappingLabelWithString: "")
-                l.font = .systemFont(ofSize: 12, weight: .semibold)
-                l.alignment = .center
-                o.addSubview(l)
-                container.addSubview(o)
-                dropOverlay = o
-            }
-            guard let o = dropOverlay else { return }
-            o.frame = dropRect()
-            o.radius = tabRadius
-            if let l = o.subviews.first as? NSTextField {
-                l.stringValue = !vertical ? "Add \(appName) to this group"
-                    : sideWidth < sidebarMinNamed ? "+" : "Add\n\(appName)"
-                l.preferredMaxLayoutWidth = max(0, o.bounds.width - 8)
-                layoutDropLabel(o)
-            }
-            alphaValue = 1
-            orderFrontRegardless()
-        } else if let o = dropOverlay {
-            o.removeFromSuperview()
-            dropOverlay = nil
         }
     }
 
@@ -1084,38 +942,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             hint.animator().alphaValue = on ? 1 : 0
         }
     }
-    // MARK: Renaming in place
-
-    /// A bar showing the group's name (the top bar, or a sidebar that isn't icons only): edit it right there. Return saves, Esc cancels, clicking
-    /// anywhere else saves. Returns false when there's no name on screen to edit (use the dialog).
-    func beginRename() -> Bool {
-        guard nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
-        let f = BarTextField(string: g.title ?? "")
-        f.placeholderString = "Group name"
-        f.font = .systemFont(ofSize: 12, weight: .bold)
-        f.isBezeled = false
-        f.isBordered = false
-        f.drawsBackground = false
-        f.focusRingType = .none
-        nameBox.color = NSColor.labelColor.withAlphaComponent(0.08)
-        nameBox.borderColor = NSColor.labelColor.withAlphaComponent(0.12)
-        nameBox.borderWidth = 1
-        nameBox.radius = 7
-        container.addSubview(nameBox)
-        f.cell?.isScrollable = true
-        f.cell?.wraps = false
-        f.cell?.usesSingleLineMode = true
-        f.delegate = self
-        container.addSubview(f)
-        nameField = f
-        nameView.alphaValue = 0
-        if vertical { placeNameField(f, over: nameView) } else { layoutTabs() }
-        makeKey()
-        makeFirstResponder(f)
-        f.currentEditor()?.selectAll(nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(renameLostKey), name: NSWindow.didResignKeyNotification, object: self)
-        return true
-    }
+    // MARK: Renaming in place (see TabBar+Rename.swift). The field editor is stored, so it stays here.
 
     private lazy var barFieldEditor: BarFieldEditor = {
         let e = BarFieldEditor()
@@ -1124,37 +951,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }()
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
         object is BarTextField ? barFieldEditor : super.fieldEditor(createFlag, for: object)
-    }
-
-    private func placeNameField(_ f: NSTextField, over n: NSView) {
-        // The box spans the name's row with 10 pt of room either side of the text and 6 pt above and below.
-        let th = f.intrinsicContentSize.height
-        let box = NSRect(x: n.frame.minX + 2, y: (n.frame.midY - (th + 12) / 2).rounded(), width: max(40, n.frame.width - 4), height: th + 12)
-        nameBox.frame = box
-        f.frame = NSRect(x: box.minX + 10, y: box.minY + 6, width: max(20, box.width - 20), height: th)
-    }
-
-    @objc private func renameLostKey() { endRename(save: true) }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-        if sel == #selector(NSResponder.insertNewline(_:)) { endRename(save: true); return true }
-        if sel == #selector(NSResponder.cancelOperation(_:)) { endRename(save: false); return true }
-        return false
-    }
-
-    private func endRename(save: Bool) {
-        guard let f = nameField else { return }
-        nameField = nil              // first: everything below can come back here
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: self)
-        let text = f.stringValue
-        f.delegate = nil
-        f.removeFromSuperview()
-        nameBox.removeFromSuperview()
-        nameView?.alphaValue = 1
-        if !vertical { layoutTabs() }                // back to the name's own width
-        guard let g = group else { return }
-        if save { Huddle.shared.setTitle(g, text) }
-        Huddle.shared.focusGroupApp(g)
     }
 
     func hide() {

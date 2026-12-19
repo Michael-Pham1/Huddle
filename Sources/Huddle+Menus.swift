@@ -1,9 +1,7 @@
 import AppKit
-import QuartzCore
 import ApplicationServices
 import Carbon.HIToolbox
 import ServiceManagement
-import UniformTypeIdentifiers
 
 extension Huddle {
     // MARK: Menus
@@ -103,7 +101,7 @@ extension Huddle {
             return m
         }
         m.addItem(ActionItem("Go to \(g.name)") { [weak g] in
-            if let g { Huddle.shared.switchTo(g, g.active, activate: true) }
+            if let g { Huddle.shared.switchTo(g, g.activeIndex, activate: true) }
         })
         m.addItem(.separator())
         for (i, t) in g.tabs.enumerated() {
@@ -117,7 +115,7 @@ extension Huddle {
                 title += badge.isEmpty ? "  •" : "  (\(badge))"
             }
             // ✓ the focused tab, – the other side of a split that's showing.
-            let state: NSControl.StateValue = i == g.active ? .on : g.shownTabs.contains(t) ? .mixed : .off
+            let state: NSControl.StateValue = t == g.activeTab ? .on : g.shownTabs.contains(t) ? .mixed : .off
             m.addItem(ActionItem(title, image: Apps.icon(t.bid), state: state) { [weak g] in
                 if let g, let index = g.tabs.firstIndex(of: t) { Huddle.shared.switchTo(g, index, activate: true) }
             })

@@ -449,5 +449,79 @@ do {
     check(scr.contains(edge), "notice stays on screen: \(edge)")
 }
 
+// MARK: SidebarLayout (container coordinates, y up)
+
+do {
+    func side(width: CGFloat, height: CGFloat = 800, _ p: TabPlacement = .left, tabs: Int = 3, name: Bool = true,
+              expanding: Bool = false, switcher: Int = 0) -> SidebarLayout {
+        let x: CGFloat = p == .right ? 400 - width : 0
+        return SidebarLayout.compute(area: CGRect(x: x, y: 0, width: width, height: height), placement: p, tabCount: tabs,
+                                     hasName: name, expanding: expanding, switcherCount: switcher, sizeButtonCount: 2, gap: 2)
+    }
+
+    // A wide sidebar with a name: the name on top, then rows 40 tall and 2 apart, then "Add Window".
+    let wide = side(width: 160)
+    check(!wide.iconOnly && wide.showsSubtitles && wide.iconStrip == 0, "160 pt: names and titles")
+    same(wide.name ?? .null, CGRect(x: 6, y: 764, width: 146, height: 28), "wide: the name at the top")
+    same(wide.tabsTop, 760, "wide: rows start under the name")
+    same(wide.slot(0), CGRect(x: 6, y: 720, width: 146, height: 40), "wide: first row")
+    same(wide.slot(2), CGRect(x: 6, y: 636, width: 146, height: 40), "wide: third row")
+    same(wide.add, CGRect(x: 6, y: 594, width: 146, height: 40), "wide: Add Window under the rows, as tall as one")
+    check(wide.nameDivider == nil, "wide: no line under the rows")
+    // Width buttons side by side with a header, no switcher.
+    same(wide.sizeButtons[0], CGRect(x: 50, y: 8, width: 28, height: 28), "wide: first width button")
+    same(wide.sizeButtons[1], CGRect(x: 80, y: 8, width: 28, height: 28), "wide: second width button beside it")
+    same(wide.sizeHeader ?? .null, CGRect(x: 12, y: 37, width: 134, height: 13), "wide: Tab Size header over the buttons")
+    check(wide.groupsHeader == nil && wide.switcher.isEmpty && wide.switcherDivider == nil && wide.sizeDivider == nil,
+          "wide: nothing for a switcher without one")
+    check(!side(width: 130).showsSubtitles && !side(width: 130).iconOnly, "130 pt: names without titles")
+    check(side(width: 160, name: false).name == nil && side(width: 160, name: false).tabsTop == 792, "no name: rows start at the top")
+
+    // A switcher in a row, between two lines, with its own header.
+    let sw = side(width: 160, switcher: 3)
+    same(sw.switcher[0], CGRect(x: 35, y: 68, width: 28, height: 28), "wide switcher: first button")
+    same(sw.switcher[2], CGRect(x: 95, y: 68, width: 28, height: 28), "wide switcher: in one row")
+    same(sw.groupsHeader ?? .null, CGRect(x: 12, y: 97, width: 134, height: 13), "wide switcher: Groups header over it")
+    same(sw.switcherDivider ?? .null, CGRect(x: 12, y: 119, width: 134, height: 1), "wide switcher: line above")
+    same(sw.sizeDivider ?? .null, CGRect(x: 12, y: 59, width: 134, height: 1), "wide switcher: line between it and the width buttons")
+    same(side(width: 160, switcher: 7).switcher[0].width, 19, "a switcher row that doesn't fit gets smaller buttons")
+
+    // The icons-only strip: rows keep the strip's size at the outer edge, buttons stacked, no headers or name.
+    for p in [TabPlacement.left, .right] {
+        let strip = side(width: 52, p, switcher: 2)
+        let x0: CGFloat = p == .right ? 348 : 0
+        check(strip.iconOnly && strip.name == nil && strip.sizeHeader == nil && strip.groupsHeader == nil, "strip \(p): icons only")
+        same(strip.slot(0), CGRect(x: x0 + (p == .left ? 6 : 8), y: 752, width: 38, height: 40), "strip \(p): first row")
+        same(strip.sizeButtons[0], CGRect(x: x0 + (p == .left ? 11 : 13), y: 38, width: 28, height: 28), "strip \(p): width buttons stacked")
+        same(strip.sizeButtons[1].minY, 8, "strip \(p): second width button at the bottom")
+        same(strip.switcher[0], CGRect(x: x0 + (p == .left ? 11 : 13), y: 113, width: 28, height: 28), "strip \(p): switcher stacked")
+        same(strip.switcherDivider ?? .null, CGRect(x: x0 + (p == .left ? 15 : 17), y: 149, width: 20, height: 1), "strip \(p): short line above")
+        // Dragged wider but still icons only: the rows stay strip-sized at the outer edge.
+        let dragged = side(width: 100, p)
+        same(dragged.slot(0), CGRect(x: (p == .right ? 300 : 0) + (p == .left ? 6 : 8 + 86 - 38), y: 752, width: 38, height: 40),
+             "icons only at 100 pt \(p): row narrowed to the outer edge")
+    }
+
+    // Lots of tabs: rows shrink to fit, but never under 30 pt.
+    let many = side(width: 160, height: 600, tabs: 14)
+    same(many.rowH, 30, "14 tabs: rows shrink to fit")
+    same(many.add.height, many.rowH, "14 tabs: Add Window shrinks with them")
+    same(side(width: 160, height: 600, tabs: 40).rowH, 30, "40 tabs: rows stop at 30 pt")
+    same(side(width: 160, height: 600, tabs: 12).rowH, 36, "12 tabs: rows a little shorter")
+
+    // Expanded on hover: rows keep the strip's spots (no name above), the name moves below with a line.
+    let ex = side(width: sidebarExpanded, tabs: 3, expanding: true, switcher: 2)
+    let strip = side(width: 52, tabs: 3, switcher: 2)
+    check(!ex.iconOnly && ex.iconStrip == 38, "expanded: wide rows, icons kept in the strip's column")
+    same(ex.tabsTop, strip.tabsTop, "expanded: rows start where the strip's do")
+    same(ex.rowH, strip.rowH, "expanded: rows as tall as the strip's")
+    same(ex.nameDivider ?? .null, CGRect(x: 12, y: 619, width: ex.rowW - 12, height: 1), "expanded: a line under Add Window")
+    same(ex.name ?? .null, CGRect(x: 6, y: 586, width: ex.rowW, height: 28), "expanded: the name below the line")
+    check(ex.sizeHeader != nil && ex.groupsHeader != nil, "expanded: headers over the button rows")
+    let crowded = side(width: sidebarExpanded, height: 500, tabs: 10, expanding: true, switcher: 2)
+    same(crowded.rowH, side(width: 52, height: 500, tabs: 10, switcher: 2).rowH,
+         "expanded: rows shrink like the strip's (stacked buttons' height reserved)")
+}
+
 print(failures == 0 ? "All \(checks) checks passed." : "\(failures) of \(checks) checks failed.")
 exit(failures == 0 ? 0 : 1)
