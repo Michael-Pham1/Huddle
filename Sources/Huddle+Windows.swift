@@ -115,7 +115,7 @@ extension Huddle {
         if g.isSplitShowing {
             for (t, w) in wins { setSlot(g, t, w) }
         } else {
-            switchTo(g, g.active, activate: false)
+            switchTo(g, g.activeIndex, activate: false)
         }
     }
 

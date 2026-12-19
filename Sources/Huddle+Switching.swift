@@ -15,7 +15,7 @@ extension Huddle {
         }
         if g.opening != nil { g.pendingOpen = nil; g.bar.update(g) }   // a new switch cancels a pending open
         // The other side of the split that's showing is already on screen: only the focus moves.
-        if index != g.active, g.isSplitShowing, let cur = g.activeTab, g.partner(of: cur) == tab,
+        if tab != g.activeTab, g.isSplitShowing, let cur = g.activeTab, g.partner(of: cur) == tab,
            let app = Apps.running(tab.bid), !app.isHidden, tab.window != nil {
             focusSide(g, index, app, activate: activate)
             return
@@ -32,7 +32,7 @@ extension Huddle {
         let tab = g.tabs[index]
         let sameApp = g.activeTab?.bid == tab.bid
         let needsActivation = activate && !app.isActive
-        g.active = index
+        g.activeTab = tab
         if !sameApp || needsActivation {
             suppressUntil = Date().addingTimeInterval(Timing.focusSettle)
             switchTarget = tab
@@ -60,7 +60,7 @@ extension Huddle {
         let tab = g.tabs[index]
         let home = activate ? space(of: g) : nil
         let wasDocked = g.docked
-        g.active = index
+        g.activeTab = tab
         g.revealUntil = Date().addingTimeInterval(Timing.switchFlash)
         suppressUntil = Date().addingTimeInterval(Timing.switchSettle)
         switchTarget = tab
@@ -131,7 +131,7 @@ extension Huddle {
         guard g.presentation === transition else { return }
         g.presentation = nil
         g.holdDock = false
-        if let previous = transition.previous, let i = g.tabs.firstIndex(of: previous) { g.active = i }
+        if let previous = transition.previous, g.tabs.contains(previous) { g.activeTab = previous }
         SplitCurtain.shared.windowsInPlace()
         refreshAll()
     }
@@ -403,7 +403,7 @@ extension Huddle {
     /// Goes to a group: its current tab, on its own Space.
     func goTo(_ g: TabGroup) {
         lastGroup = g.id
-        switchTo(g, g.active, activate: true)
+        switchTo(g, g.activeIndex, activate: true)
     }
 
     /// ⌘⇧J / ⌘⇧K: the previous or next group, in the menu's order. From an app outside every group, the
@@ -424,6 +424,6 @@ extension Huddle {
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               let g = focusedGroup(of: front), g.tabs.count > 1 else { return }
         let n = g.tabs.count
-        switchTo(g, ((g.active + step) % n + n) % n, activate: true)
+        switchTo(g, ((g.activeIndex + step) % n + n) % n, activate: true)
     }
 }

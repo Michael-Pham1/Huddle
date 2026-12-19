@@ -208,11 +208,8 @@ extension Huddle {
     }
 
     func insertWindowTab(_ bid: String, in g: TabGroup) -> Tab {
-        let oldActive = g.activeTab
         let tab = Tab(bid: bid)
-        let index = WindowTabs.insertionIndex(for: bid, in: g.tabs.map(\.bid))
-        g.tabs.insert(tab, at: index)
-        if let oldActive, let i = g.tabs.firstIndex(of: oldActive) { g.active = i }
+        g.tabs.insert(tab, at: WindowTabs.insertionIndex(for: bid, in: g.tabs.map(\.bid)))
         return tab
     }
 
@@ -241,7 +238,7 @@ extension Huddle {
         }
         lastFocused[tab.bid] = tab.id
         if app.isActive { lastGroup = g.id }
-        if i != g.active {
+        if tab != g.activeTab {
             switchTo(g, i, activate: false)
         } else if activated || newWindow {
             let shown = g.shownTabs
@@ -355,7 +352,7 @@ extension Huddle {
         let wasShown = g.shownTabs.contains(tab)
         tab.minimized = true
         guard wasShown else { return }
-        let next = tab == g.activeTab ? nextAfterClosing(g, g.active) : g.active
+        let next = tab == g.activeTab ? nextAfterClosing(g, g.activeIndex) : g.activeIndex
         if g.split?.contains(tab) == true { g.split = nil; g.syncedFrame = nil }
         if let next { switchTo(g, next, activate: activate) }
         else if let app = Apps.running(tab.bid) { putAway(tab.bid, app: app) }
@@ -387,7 +384,7 @@ extension Huddle {
             let lostShown = shown.contains(where: removedTabs.contains) || partner.map(removedTabs.contains) == true
             let selected = oldActive.flatMap { replacements[$0] }.flatMap { g.tabs.contains($0) ? $0 : nil }
             let next = selected ?? (oldActive.map(removedTabs.contains) == true
-                ? nextAfterClosing(g, g.active, excluding: removedTabs).map { g.tabs[$0] } : oldActive)
+                ? nextAfterClosing(g, g.activeIndex, excluding: removedTabs).map { g.tabs[$0] } : oldActive)
             if let s = g.split, removedTabs.contains(s.left) || removedTabs.contains(s.right) {
                 g.split = nil
                 g.syncedFrame = nil
@@ -410,10 +407,13 @@ extension Huddle {
                 if lastFocused[tab.bid] == tab.id { lastFocused[tab.bid] = nil }
                 if g.opening == tab { g.pendingOpen = nil }
             }
+            let oldIndex = g.activeIndex
             g.tabs.removeAll(where: removedTabs.contains)
-            g.active = next.flatMap { g.tabs.firstIndex(of: $0) } ?? min(g.active, max(0, g.tabs.count - 1))
+            // Without a next tab, the one that moved into the old position (or the new last one).
+            g.activeTab = next.flatMap { g.tabs.contains($0) ? $0 : nil }
+                ?? (g.tabs.isEmpty ? nil : g.tabs[min(oldIndex, g.tabs.count - 1)])
             if nativeMerge, lostShown, selected == nil, let next, next.bid != oldActive?.bid {
-                switchTo(g, g.active, activate: false)
+                switchTo(g, g.activeIndex, activate: false)
             }
         }
     }

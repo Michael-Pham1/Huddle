@@ -73,7 +73,6 @@ extension Huddle {
         guard keep != other, g.tabs.contains(keep), g.tabs.contains(other) else { return }
         if let why = splitProblem(g, keep, other) { NSLog("Huddle: \(why)"); g.bar.refuseSplit(why, tab: other.id); return }
         let old = g.split
-        let focused = g.activeTab
         let wasShowing = g.isSplitShowing
         g.tabs.removeAll { $0 == other }
         let k = g.tabs.firstIndex(of: keep)!
@@ -87,18 +86,15 @@ extension Huddle {
         }
         s.ratio = clampedRatio(g, s)
         g.split = s
-        if let focused, let i = g.tabs.firstIndex(of: focused) { g.active = i }
         splitChanged(g, reshow: wasShowing || g.isSplitShowing)
     }
 
     func swapSides(_ g: TabGroup) {
         guard let s = g.split, let li = g.tabs.firstIndex(of: s.left), let ri = g.tabs.firstIndex(of: s.right) else { return }
-        let focused = g.activeTab
         g.tabs.swapAt(li, ri)
         var n = Split(left: s.right, right: s.left, ratio: 1 - s.ratio)   // each app keeps its width
         n.ratio = clampedRatio(g, n)
         g.split = n
-        if let focused, let i = g.tabs.firstIndex(of: focused) { g.active = i }
         splitChanged(g, reshow: g.isSplitShowing)
     }
 
@@ -113,7 +109,7 @@ extension Huddle {
     func splitChanged(_ g: TabGroup, reshow: Bool) {
         g.syncedFrame = nil
         save()
-        if reshow { switchTo(g, g.active, activate: true) } else { refreshAll() }
+        if reshow { switchTo(g, g.activeIndex, activate: true) } else { refreshAll() }
     }
 
     /// ⌥-click on a tab: show it next to the tab you're on. With a split showing, it replaces the side

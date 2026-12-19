@@ -123,7 +123,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         needsInitialRestore = false
         restoreRunningApps(present: false)
         saveFreedWindows()
-        for g in groups where g.activeTab?.window != nil && g.activeTab?.minimized == false { switchTo(g, g.active, activate: false) }
+        for g in groups where g.activeTab?.window != nil && g.activeTab?.minimized == false { switchTo(g, g.activeIndex, activate: false) }
         after(Timing.resyncHiddenAfterRestore) { self.syncPutAwayFrames() }
     }
     @objc private func screenDidLock(_ note: Notification) {
@@ -360,8 +360,8 @@ final class Huddle: NSObject, NSMenuDelegate {
                 guard Apps.running(bid)?.isHidden == false, let watch = appWatches[bid],
                       let window = AX.element(watch.application, kAXFocusedWindowAttribute),
                       let wid = AX.windowID(window), let entry = self.tab(for: wid), entry.group === g,
-                      entry.tab.window != nil, !entry.tab.minimized, let i = g.tabs.firstIndex(of: entry.tab) else { continue }
-                g.active = i
+                      entry.tab.window != nil, !entry.tab.minimized, g.tabs.contains(entry.tab) else { continue }
+                g.activeTab = entry.tab
                 break
             }
         }
