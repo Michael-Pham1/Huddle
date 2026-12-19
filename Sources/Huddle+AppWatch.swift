@@ -193,10 +193,7 @@ extension Huddle {
             } else {
                 putAway(bid, app: app)
                 // An app may order a background window in front without giving it keyboard focus.
-                let shownTabs = g.shownTabs
-                if !focused, !app.isHidden,
-                   let sibling = shownTabs.first(where: { $0.bid == bid && $0 == g.activeTab })
-                        ?? shownTabs.first(where: { $0.bid == bid }),
+                if !focused, !app.isHidden, let sibling = g.shownTab(of: bid, among: g.shownTabs),
                    let shown = sibling.window {
                     AX.raise(shown)
                 }
@@ -356,7 +353,7 @@ extension Huddle {
         tab.minimized = true
         guard wasShown else { return }
         let next = tab == g.activeTab ? nextAfterClosing(g, g.active) : g.active
-        if g.split?.contains(tab) == true { g.split = nil; g.syncedFrame = nil }
+        if g.split?.contains(tab) == true { g.endSplit() }
         if let next { switchTo(g, next, activate: activate) }
         else if let app = Apps.running(tab.bid) { putAway(tab.bid, app: app) }
         refreshAll()
@@ -389,8 +386,7 @@ extension Huddle {
             let next = selected ?? (oldActive.map(removedTabs.contains) == true
                 ? nextAfterClosing(g, g.active, excluding: removedTabs).map { g.tabs[$0] } : oldActive)
             if let s = g.split, removedTabs.contains(s.left) || removedTabs.contains(s.right) {
-                g.split = nil
-                g.syncedFrame = nil
+                g.endSplit()
             }
             // Switch before removing tabs so the original frame and split curtain still have their old state.
             if !nativeMerge, lostShown, let next, let i = g.tabs.firstIndex(of: next) {
@@ -399,8 +395,7 @@ extension Huddle {
                 switchTo(g, i, activate: activate || removed.contains { $0.bid == front || $0.bid == justLost })
             }
             if let presentation = g.presentation, removedTabs.contains(presentation.tab) {
-                g.presentation = nil
-                g.holdDock = false
+                g.endPresentation()
             }
             for tab in removed {
                 if let wid = tab.wid { parked.remove(wid) }

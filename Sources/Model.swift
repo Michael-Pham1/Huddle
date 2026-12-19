@@ -174,6 +174,21 @@ final class TabGroup {
         return activeTab?.bid == bid
     }
     func partner(of t: Tab) -> Tab? { split?.partner(of: t) }
+    /// `bid`'s tab among `candidates`, preferring the active tab.
+    func shownTab(of bid: String, among candidates: [Tab]) -> Tab? {
+        if let a = activeTab, a.bid == bid, candidates.contains(a) { return a }
+        return candidates.first { $0.bid == bid }
+    }
+    /// Ends the in-flight tab switch.
+    func endPresentation() {
+        presentation = nil
+        holdDock = false
+    }
+    /// Ends the split; the put-away windows resync to the new slots.
+    func endSplit() {
+        split = nil
+        syncedFrame = nil
+    }
     var splitWindows: [Tab: AXUIElement] {
         guard let split, let left = split.left.window, let right = split.right.window else { return [:] }
         return [split.left: left, split.right: right]
