@@ -134,8 +134,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         whenCovered.removeAll()
         for g in groups {
             if g.presentation != nil { needsInitialRestore = true }
-            g.presentation = nil
-            g.holdDock = false
+            g.endPresentation()
             g.pendingOpen = nil
         }
         SplitCurtain.shared.windowsInPlace()
@@ -283,17 +282,20 @@ final class Huddle: NSObject, NSMenuDelegate {
     }
 
     private func restoreRunningApps(present: Bool) {
-        for bid in groupedBids.union(freed.values.map { $0.saved.bid }) {
+        for bid in trackedBids {
             if let app = Apps.running(bid) { startRestore(app, bid: bid, present: present) }
         }
     }
 
     private func reconnectWaitingTabs() {
         guard !screenLocked else { return }
-        for bid in groupedBids.union(freed.values.map { $0.saved.bid }) {
+        for bid in trackedBids {
             if let app = Apps.running(bid) { reconnectKnownWindows(app, bid: bid) }
         }
     }
+
+    /// The apps with a tab in any group or a freed window.
+    var trackedBids: Set<String> { groupedBids.union(freed.values.map { $0.saved.bid }) }
 
     /// The apps with a tab in any group.
     var groupedBids: Set<String> {
@@ -347,6 +349,11 @@ final class Huddle: NSObject, NSMenuDelegate {
         g.bar.hide()
     }
 
+    /// A shown tab's window gave no frame: hide the bar if it already failed, else check whether it closed.
+    private func frameLost(_ tab: Tab, in g: TabGroup) {
+        if tab.missingFrame { hideBar(g) } else { checkFailedFrame(tab) }
+    }
+
     // MARK: Refresh
 
     func refresh(_ g: TabGroup) {
@@ -374,9 +381,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             return
         }
         guard let frame = AX.frame(w) else {
-            if !arriving {
-                if tab.missingFrame { hideBar(g) } else { checkFailedFrame(tab) }
-            }
+            if !arriving { frameLost(tab, in: g) }
             return
         }
         guard !AX.bool(w, "AXFullScreen") else {
@@ -386,9 +391,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         guard let space = Spaces.of(Int(wid)) else {
             // A silent native merge can take the old selection off its Space while its AX frame
             // remains readable. Give the existing failed-window check a chance to rebind it.
-            if !arriving {
-                if tab.missingFrame { hideBar(g) } else { checkFailedFrame(tab) }
-            }
+            if !arriving { frameLost(tab, in: g) }
             return
         }
         tab.missingFrame = false
@@ -415,9 +418,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         if pair, let p = g.partner(of: tab), Apps.running(p.bid)?.isHidden == false,
            let pw = p.window, let pwid = p.wid {
             guard let pf = AX.frame(pw) else {
-                if !arriving {
-                    if p.missingFrame { hideBar(g) } else { checkFailedFrame(p) }
-                }
+                if !arriving { frameLost(p, in: g) }
                 return
             }
             p.missingFrame = false
@@ -493,8 +494,7 @@ final class Huddle: NSObject, NSMenuDelegate {
                 guard let app = Apps.running(t.bid), let w = t.window else { continue }
                 if app.isHidden {
                     if !setSlot(g, t, w) { splitRefused(g); setSlot(g, t, w) }
-                } else if let sibling = shown.first(where: { $0.bid == t.bid && $0 == g.activeTab })
-                            ?? shown.first(where: { $0.bid == t.bid }) {
+                } else if let sibling = g.shownTab(of: t.bid, among: shown) {
                     stack(t, behind: sibling, in: g)
                 }
             }
@@ -505,7 +505,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     // MARK: App events
 
     @objc func appActivated(_ n: Notification) {
-        guard !screenLocked, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        guard !screenLocked, let app = n.app,
               let bid = app.bundleIdentifier, bid != me else { return }
         if trusted, groupedBids.contains(bid) || appWatches[bid] != nil {
             reconnectKnownWindows(app, bid: bid)
@@ -519,16 +519,14 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     @objc func appUnhidden(_ n: Notification) {
         guard !screenLocked else { return }
-        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           let bid = app.bundleIdentifier, isAwaitingShow(of: bid) {
-            // The AX event will raise the target and refresh at the end of the switch. Don't make
-            // unrelated AX calls ahead of it while the old sibling might be in front.
-            if appWatches[bid]?.observesShown != true { applicationShown(bid) }
-            return
-        }
-        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           let bid = app.bundleIdentifier, let watch = appWatches[bid], watch.observesShown != true {
-            followShownApp(app, watch: watch)
+        if let app = n.app, let bid = app.bundleIdentifier {
+            if isAwaitingShow(of: bid) {
+                // The AX event will raise the target and refresh at the end of the switch. Don't make
+                // unrelated AX calls ahead of it while the old sibling might be in front.
+                if appWatches[bid]?.observesShown != true { applicationShown(bid) }
+                return
+            }
+            if let watch = appWatches[bid], watch.observesShown != true { followShownApp(app, watch: watch) }
         }
         refreshAll()
     }
@@ -544,7 +542,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     /// ⌘H on a side of the split that's showing hides the other side too: the pair hides as a unit.
     @objc func appHidden(_ n: Notification) {
         guard !screenLocked else { return }
-        if let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication, let bid = app.bundleIdentifier {
+        if let app = n.app, let bid = app.bundleIdentifier {
             for g in groups where g.isSplitShowing {
                 guard let s = g.split, s.left.bid != s.right.bid else { continue }
                 let other = s.left.bid == bid ? s.right.bid : (s.right.bid == bid ? s.left.bid : nil)
@@ -555,14 +553,14 @@ final class Huddle: NSObject, NSMenuDelegate {
     }
 
     @objc func appLaunched(_ n: Notification) {
-        guard trusted, !screenLocked, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        guard trusted, !screenLocked, let app = n.app,
               let bid = app.bundleIdentifier, groupedBids.contains(bid) else { return }
         startRestore(app, bid: bid, present: true)
         refreshAll()
     }
 
     @objc func appTerminated(_ n: Notification) {
-        guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+        guard let app = n.app,
               let bid = app.bundleIdentifier else { return }
         let released = freed.values.filter { $0.saved.bid == bid && $0.saved.pid == app.processIdentifier }.map(\.saved.wid)
         for wid in released { forgetFreedWindow(wid) }
@@ -636,4 +634,9 @@ enum Main {
         app.setActivationPolicy(.accessory)
         app.run()
     }
+}
+
+extension Notification {
+    /// The app an NSWorkspace notification is about.
+    var app: NSRunningApplication? { userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication }
 }

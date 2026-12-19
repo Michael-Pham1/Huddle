@@ -10,8 +10,7 @@ extension Huddle {
         updateNativeSelection(for: tab)
         guard let index = g.tabs.firstIndex(of: tab) else { return }
         if let pending = g.presentation, pending.tab != g.tabs[index] {
-            g.presentation = nil
-            g.holdDock = false
+            g.endPresentation()
         }
         if g.opening != nil { g.pendingOpen = nil; g.bar.update(g) }   // a new switch cancels a pending open
         // The other side of the split that's showing is already on screen: only the focus moves.
@@ -129,8 +128,7 @@ extension Huddle {
 
     private func cancelPresentation(_ g: TabGroup, _ transition: TabPresentation) {
         guard g.presentation === transition else { return }
-        g.presentation = nil
-        g.holdDock = false
+        g.endPresentation()
         if let previous = transition.previous, g.tabs.contains(previous) { g.activeTab = previous }
         SplitCurtain.shared.windowsInPlace()
         refreshAll()
@@ -278,8 +276,7 @@ extension Huddle {
             for bid in bids {
                 if let app = Apps.running(bid) { self.putAway(bid, app: app) }
             }
-            g.presentation = nil
-            g.holdDock = false
+            g.endPresentation()
             SplitCurtain.shared.windowsInPlace()
             self.refreshAll()
             self.save()
@@ -311,7 +308,7 @@ extension Huddle {
                 if !app.isHidden { app.hide() }
                 return
             case .stack:
-                if !beforeUnhide, !t.minimized, let shown = local.first(where: { $0 == g.activeTab }) ?? local.first {
+                if !beforeUnhide, !t.minimized, let shown = g.shownTab(of: bid, among: local) {
                     stack(t, behind: shown, in: g)
                 }
             case .minimize:
@@ -337,8 +334,7 @@ extension Huddle {
         // The other side grows to full size first, then the action runs behind it.
         if let p = g.partner(of: tab) {
             let shownSide = g.isSplitShowing
-            g.split = nil
-            g.syncedFrame = nil
+            g.endSplit()
             if shownSide, !excluding.contains(p), let pi = g.tabs.firstIndex(of: p) {
                 whenCovered[tab] = action
                 switchTo(g, pi, activate: activate)
