@@ -251,7 +251,12 @@ final class Huddle: NSObject, NSMenuDelegate {
                 guard let owner = self.tab(for: w.id)?.group else { return self.freed[w.id] != nil || !pids.contains(w.pid) }
                 return owner !== g
             }.map(\.frame)
-            let covered = Geometry.isCovered(Screens.flip(g.bar.frame), by: inFront)
+            // The panel's frame from the same read as the windows. During a Space switch every frame in that
+            // read includes the slide offset, but `bar.frame` doesn't: against it, the outgoing Space's windows
+            // still covered the incoming bar, which hid it for most of the slide.
+            let barID = CGWindowID(g.bar.windowNumber)
+            let barFrame = have.first { $0.id == barID }?.frame ?? Screens.flip(g.bar.frame)
+            let covered = Geometry.isCovered(barFrame, by: inFront)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }
@@ -264,7 +269,8 @@ final class Huddle: NSObject, NSMenuDelegate {
         // ordered front left it over the front group's bar until the next check (after Mission Control,
         // the other group's tabs showed for ~0.2 s).
         if !raised {
-            let actual = want.sorted { (have.firstIndex(of: CGWindowID($0.windowNumber)) ?? .max) < (have.firstIndex(of: CGWindowID($1.windowNumber)) ?? .max) }
+            let order = have.map(\.id)
+            let actual = want.sorted { (order.firstIndex(of: CGWindowID($0.windowNumber)) ?? .max) < (order.firstIndex(of: CGWindowID($1.windowNumber)) ?? .max) }
             guard actual != want else { return }
         }
         for k in 1..<want.count { want[k].order(.below, relativeTo: want[k - 1].windowNumber) }

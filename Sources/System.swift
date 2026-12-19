@@ -229,17 +229,19 @@ enum Screens {
         return (0..<CFArrayGetCount(a)).map { CGWindowID(UInt(bitPattern: CFArrayGetValueAtIndex(a, $0))) }
     }
     /// From one window-server call: the normal-level windows on screen, front to back, with their frames
-    /// (AX coordinates), and Huddle's own windows on screen (any level), front to back.
-    static func windowStack() -> (stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)], own: [CGWindowID]) {
+    /// (AX coordinates), and Huddle's own windows on screen (any level), front to back, with theirs.
+    /// All the frames come from the same moment, so during a Space switch they all include the slide offset.
+    static func windowStack() -> (stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)], own: [(id: CGWindowID, frame: CGRect)]) {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return ([], []) }
         let me = ProcessInfo.processInfo.processIdentifier
-        var stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)] = [], own: [CGWindowID] = []
+        var stack: [(id: CGWindowID, pid: pid_t, frame: CGRect)] = [], own: [(id: CGWindowID, frame: CGRect)] = []
         for w in list {
             guard let id = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
-            if pid == me { own.append(id); continue }
-            guard (w[kCGWindowLayer as String] as? Int) == 0, let d = w[kCGWindowBounds as String] as? NSDictionary,
+                  let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  let d = w[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: d) else { continue }
+            if pid == me { own.append((id, r)); continue }
+            guard (w[kCGWindowLayer as String] as? Int) == 0 else { continue }
             stack.append((id, pid, r))
         }
         return (stack, own)
