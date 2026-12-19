@@ -9,7 +9,14 @@ extension Huddle {
     @discardableResult
     func observeApp(_ app: NSRunningApplication, bid: String) -> AppWatch? {
         guard trusted else { return nil }
-        if let watch = appWatches[bid], watch.pid == app.processIdentifier, watch.launchDate == app.launchDate { return watch }
+        if let watch = appWatches[bid] {
+            if watch.pid == app.processIdentifier, watch.launchDate == app.launchDate { return watch }
+            // A second process of an app that's still running isn't the app relaunching. Clicking a Discord
+            // notification starts one that hands over to the first and quits within a second. Watching it
+            // made its quitting look like Discord's, which removed the tab.
+            if watch.pid != app.processIdentifier,
+               NSRunningApplication(processIdentifier: watch.pid)?.isTerminated == false { return nil }
+        }
         let watch = AppWatch(bid: bid, pid: app.processIdentifier, launchDate: app.launchDate)
         appWatches[bid] = watch
         return watch

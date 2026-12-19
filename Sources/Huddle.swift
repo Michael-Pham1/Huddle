@@ -506,7 +506,7 @@ final class Huddle: NSObject, NSMenuDelegate {
               let bid = app.bundleIdentifier, bid != me else { return }
         if trusted, groupedBids.contains(bid) || appWatches[bid] != nil {
             reconnectKnownWindows(app, bid: bid)
-            if let watch = appWatches[bid] { appFocusChanged(app, watch: watch, activated: true) }
+            if let watch = appWatches[bid], watch.pid == app.processIdentifier { appFocusChanged(app, watch: watch, activated: true) }
         }
         if let previous = lastFront, previous != bid { frontLost = (previous, Date()) }
         lastFront = bid
