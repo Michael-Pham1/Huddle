@@ -1,9 +1,4 @@
 import AppKit
-import QuartzCore
-import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 /// The bar's background when it's a solid color (Tab Bar → Tab Background → Color…).
 final class SolidBackground: NSView {

@@ -4,11 +4,7 @@
 // sits above it. Other tabs are put away by hiding their app, stacking or minimizing.
 
 import AppKit
-import QuartzCore
 import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
