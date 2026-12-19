@@ -332,7 +332,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             } else {
                 let n = TabView(kind: .name, vertical: vertical, state: state)
                 n.onClick = { [weak g] in if let g { Huddle.shared.rename(g) } }
-                n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.active) } ?? NSMenu() }
+                n.menuProvider = { [weak g] in g.map { Huddle.shared.tabMenu($0, $0.activeIndex) } ?? NSMenu() }
                 container.addSubview(n)
                 nameView = n
             }

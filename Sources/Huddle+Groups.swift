@@ -43,7 +43,7 @@ extension Huddle {
 
         if !g.tabs.isEmpty {
             let preferred = group == nil ? anchor : nil
-            let index = preferred.flatMap { wid in g.tabs.firstIndex { $0.wid == wid } } ?? g.active
+            let index = preferred.flatMap { wid in g.tabs.firstIndex { $0.wid == wid } } ?? g.activeIndex
             switchTo(g, index, activate: true)
         }
         for (tab, wasParked) in released { revealReleased(tab, wasParked: wasParked) }
@@ -92,7 +92,6 @@ extension Huddle {
 
     func moveTab(_ g: TabGroup, from: Int, to: Int) {
         guard g.tabs.indices.contains(from), g.tabs.indices.contains(to), from != to else { return }
-        let activeTab = g.activeTab
         let oldSplit = g.split
         let wasShowing = g.isSplitShowing
         let tab = g.tabs.remove(at: from)
@@ -110,7 +109,6 @@ extension Huddle {
                 g.validateSplit()        // a tab dropped between the two sides goes after the pair
             }
         }
-        if let activeTab, let i = g.tabs.firstIndex(of: activeTab) { g.active = i }
         if g.split != oldSplit {
             splitChanged(g, reshow: wasShowing)
             return
