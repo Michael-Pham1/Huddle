@@ -1,9 +1,4 @@
 import AppKit
-import QuartzCore
-import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 extension Huddle {
     // MARK: Group editing

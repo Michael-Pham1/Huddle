@@ -1,9 +1,4 @@
 import AppKit
-import QuartzCore
-import ApplicationServices
-import Carbon.HIToolbox
-import ServiceManagement
-import UniformTypeIdentifiers
 
 // MARK: - Tab bar (a glass strip that sits on top of the group's window)
 
