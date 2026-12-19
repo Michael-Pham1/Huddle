@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 // MARK: - Tab bar (a glass strip that sits on top of the group's window)
 
-final class TabBar: NSPanel, NSTextFieldDelegate {
+final class TabBar: NSPanel {
     weak var group: TabGroup?
 
     /// When the layout changes, reuse each view whose tab is still here.
@@ -24,11 +24,11 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var pairLive = false             // both sides are on screen
     private var background: NSView              // the glass (or solid color); it can slide within the panel (Auto-Hide → Slide)
     private let root = BarContent()              // the panel's content: clear, holds the glass
-    private let container: BarContent
+    let container: BarContent
     private let highlight = FillView()
     private let pairOutline = FillView()     // joins a split's two tabs while another tab is showing
     private let pill = SeamPill()            // the split's swap and unsplit buttons, on the seam (see updatePill)
-    private var nameView: TabView?
+    var nameView: TabView?
     private var tabViews: [TabView] = []
     private var plusView: TabView?
     private var tabsStartX: CGFloat = 0
@@ -37,10 +37,10 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     // Sidebar (vertical) layout
     private(set) var placement: TabPlacement = .top
     private(set) var sideWidth: CGFloat = 200
-    private var vertical: Bool { placement.isSide }
+    var vertical: Bool { placement.isSide }
     private var side = SidebarLayout()         // the last sidebar layout: rows for slotFrame and tab drags
     private var overlayMode = false
-    private var dropOverlay: FillView?
+    var dropOverlay: FillView?                 // see TabBar+Drop.swift
     /// Where the glass sits in the panel when the bar shows, and where it slides to when it hides (just
     /// outside the panel, which clips it: off the window's top edge, or off its side for a sidebar card).
     /// A faint line on the window's edge while a floating sidebar is hidden, so you know it's there.
@@ -49,12 +49,12 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     private var glassHidden = NSRect.zero
     /// Hover to expand (see HoverExpander): the icons-only strip it watches, and the expander.
     private let hoverZone = HoverZone()
-    private lazy var expander = makeExpander()
+    lazy var expander = makeExpander()
     /// Laid out wide for hover-expand, over the window.
     private var expanding: Bool { expander.isOut }
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
-    private var nameField: NSTextField?      // renaming the group in place, over its name
-    private let nameBox = FillView()         // the field's rounded background, with room around the text
+    var nameField: NSTextField?              // renaming the group in place, over its name (TabBar+Rename.swift)
+    let nameBox = FillView()                 // the field's rounded background, with room around the text
     /// At the sidebar's bottom: switch between icons only and names with window titles.
     private let sizeButtons = [
         SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
@@ -495,7 +495,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
         return NSRect(x: tabsStartX + CGFloat(i) * (tabW + gap), y: container.bounds.height - barHeight + 3, width: tabW, height: h)
     }
 
-    private func layoutTabs(updateHighlight: Bool = true) {
+    func layoutTabs(updateHighlight: Bool = true) {
         container.frame = background.bounds
         if !vertical {
             sizeButtons.forEach { $0.isHidden = true }
@@ -576,7 +576,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
 
     /// The part of the panel the sidebar shows in: `sideWidth` wide, at the panel's outer edge. The rest
     /// of the panel is behind the window.
-    private func sideArea() -> NSRect {
+    func sideArea() -> NSRect {
         let b = container.bounds
         let w = min(shownWidth, b.width)
         return NSRect(x: placement == .right ? b.width - w : 0, y: 0, width: w, height: b.height)
@@ -744,63 +744,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
                 t.animator().frame = slotFrame(dragFrom)
             }
             placeHighlight(animated: true)
-        }
-    }
-
-    // MARK: Drop target (dragging another app's window onto this bar)
-
-    private func dropRect() -> NSRect {
-        if vertical { return sideArea().insetBy(dx: 4, dy: 4) }
-        return NSRect(x: 3, y: container.bounds.height - barHeight + 2, width: container.bounds.width - 6, height: barHeight - 4)
-    }
-
-    /// Where a window dragged over this bar offers to join the group (screen coordinates): the tab strip,
-    /// or the whole sidebar.
-    func dropZone() -> NSRect {
-        let f = frame
-        if vertical {
-            let w = min(sideWidth, f.width)
-            return NSRect(x: placement == .right ? f.maxX - w : f.minX, y: f.minY, width: w, height: f.height)
-        }
-        return NSRect(x: f.minX, y: f.maxY - barHeight - 10, width: f.width, height: barHeight + 20)
-    }
-
-    /// The drop overlay's label: one line on the top bar; "Add" over the app's name in a sidebar, or
-    /// just a + with icons only.
-    private func layoutDropLabel(_ o: FillView) {
-        guard let l = o.subviews.first as? NSTextField else { return }
-        let lh = l.intrinsicContentSize.height
-        l.frame = NSRect(x: 4, y: (o.bounds.height - lh) / 2, width: max(0, o.bounds.width - 8), height: lh)
-    }
-
-    func setDropTarget(_ appName: String?) {
-        if let appName {
-            expander.collapse()
-            if dropOverlay == nil {
-                let o = FillView()
-                o.color = NSColor.controlAccentColor.withAlphaComponent(0.22)
-                o.borderColor = .controlAccentColor
-                let l = NSTextField(wrappingLabelWithString: "")
-                l.font = .systemFont(ofSize: 12, weight: .semibold)
-                l.alignment = .center
-                o.addSubview(l)
-                container.addSubview(o)
-                dropOverlay = o
-            }
-            guard let o = dropOverlay else { return }
-            o.frame = dropRect()
-            o.radius = tabRadius
-            if let l = o.subviews.first as? NSTextField {
-                l.stringValue = !vertical ? "Add \(appName) to this group"
-                    : sideWidth < sidebarMinNamed ? "+" : "Add\n\(appName)"
-                l.preferredMaxLayoutWidth = max(0, o.bounds.width - 8)
-                layoutDropLabel(o)
-            }
-            alphaValue = 1
-            orderFrontRegardless()
-        } else if let o = dropOverlay {
-            o.removeFromSuperview()
-            dropOverlay = nil
         }
     }
 
@@ -1004,38 +947,7 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
             hint.animator().alphaValue = on ? 1 : 0
         }
     }
-    // MARK: Renaming in place
-
-    /// A bar showing the group's name (the top bar, or a sidebar that isn't icons only): edit it right there. Return saves, Esc cancels, clicking
-    /// anywhere else saves. Returns false when there's no name on screen to edit (use the dialog).
-    func beginRename() -> Bool {
-        guard nameField == nil, let nameView, !nameView.isHidden, isVisible, let g = group else { return false }
-        let f = BarTextField(string: g.title ?? "")
-        f.placeholderString = "Group name"
-        f.font = .systemFont(ofSize: 12, weight: .bold)
-        f.isBezeled = false
-        f.isBordered = false
-        f.drawsBackground = false
-        f.focusRingType = .none
-        nameBox.color = NSColor.labelColor.withAlphaComponent(0.08)
-        nameBox.borderColor = NSColor.labelColor.withAlphaComponent(0.12)
-        nameBox.borderWidth = 1
-        nameBox.radius = 7
-        container.addSubview(nameBox)
-        f.cell?.isScrollable = true
-        f.cell?.wraps = false
-        f.cell?.usesSingleLineMode = true
-        f.delegate = self
-        container.addSubview(f)
-        nameField = f
-        nameView.alphaValue = 0
-        if vertical { placeNameField(f, over: nameView) } else { layoutTabs() }
-        makeKey()
-        makeFirstResponder(f)
-        f.currentEditor()?.selectAll(nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(renameLostKey), name: NSWindow.didResignKeyNotification, object: self)
-        return true
-    }
+    // MARK: Renaming in place (see TabBar+Rename.swift). The field editor is stored, so it stays here.
 
     private lazy var barFieldEditor: BarFieldEditor = {
         let e = BarFieldEditor()
@@ -1044,37 +956,6 @@ final class TabBar: NSPanel, NSTextFieldDelegate {
     }()
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
         object is BarTextField ? barFieldEditor : super.fieldEditor(createFlag, for: object)
-    }
-
-    private func placeNameField(_ f: NSTextField, over n: NSView) {
-        // The box spans the name's row with 10 pt of room either side of the text and 6 pt above and below.
-        let th = f.intrinsicContentSize.height
-        let box = NSRect(x: n.frame.minX + 2, y: (n.frame.midY - (th + 12) / 2).rounded(), width: max(40, n.frame.width - 4), height: th + 12)
-        nameBox.frame = box
-        f.frame = NSRect(x: box.minX + 10, y: box.minY + 6, width: max(20, box.width - 20), height: th)
-    }
-
-    @objc private func renameLostKey() { endRename(save: true) }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
-        if sel == #selector(NSResponder.insertNewline(_:)) { endRename(save: true); return true }
-        if sel == #selector(NSResponder.cancelOperation(_:)) { endRename(save: false); return true }
-        return false
-    }
-
-    private func endRename(save: Bool) {
-        guard let f = nameField else { return }
-        nameField = nil              // first: everything below can come back here
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: self)
-        let text = f.stringValue
-        f.delegate = nil
-        f.removeFromSuperview()
-        nameBox.removeFromSuperview()
-        nameView?.alphaValue = 1
-        if !vertical { layoutTabs() }                // back to the name's own width
-        guard let g = group else { return }
-        if save { Huddle.shared.setTitle(g, text) }
-        Huddle.shared.focusGroupApp(g)
     }
 
     func hide() {
