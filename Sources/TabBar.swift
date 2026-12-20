@@ -161,7 +161,8 @@ final class TabBar: NSPanel {
         container.addSubview(sizeHeader)
         for b in sizeButtons {
             b.isHidden = true
-            b.onClick = { [weak self] w in
+            let w = b.width
+            b.onClick = { [weak self] in
                 guard let g = self?.group else { return }
                 Huddle.shared.setSidebarWidth(g, w)
             }

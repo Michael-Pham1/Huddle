@@ -91,22 +91,13 @@ final class BadgeView: NSView {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
-/// One of the sidebar's three width buttons (icons only, names, names and titles). Like everything on the
-/// bar, clicking it mustn't bring the bar to the front (see `BarContent`).
-final class SidebarSizeButton: NSView {
-    let width: CGFloat
+/// A small button on the bar that draws an icon over a rounded fill (stronger when selected, faint on hover):
+/// the sidebar's width buttons and the group switcher. Subclasses draw the icon. Like everything on the bar,
+/// clicking it mustn't bring the bar to the front (see `BarContent`).
+class BarIconButton: NSView {
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
-    var onClick: ((CGFloat) -> Void)?
-    private let symbol: String
+    var onClick: (() -> Void)?
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
-
-    init(symbol: String, width: CGFloat, tip: String) {
-        self.symbol = symbol
-        self.width = width
-        super.init(frame: .zero)
-        toolTip = tip
-    }
-    required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
@@ -119,20 +110,42 @@ final class SidebarSizeButton: NSView {
     override func mouseExited(with event: NSEvent) { hovering = false }
     override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?(width) }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
     }
+
+    /// Draws the icon to fit in `r` (a square of at most 16 pt).
+    func drawIcon(in r: NSRect, color: NSColor) {}
 
     override func draw(_ dirtyRect: NSRect) {
         if selected || hovering {
             NSColor.labelColor.withAlphaComponent(selected ? 0.18 : 0.08).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
         }
-        let color: NSColor = selected ? .labelColor : .secondaryLabelColor
+        let side = max(0, min(16, bounds.width - 8, bounds.height - 8))
+        let r = NSRect(x: ((bounds.width - side) / 2).rounded(), y: ((bounds.height - side) / 2).rounded(), width: side, height: side)
+        drawIcon(in: r, color: selected ? .labelColor : .secondaryLabelColor)
+    }
+}
+
+/// One of the sidebar's two width buttons (icons only, or names and window titles).
+final class SidebarSizeButton: BarIconButton {
+    let width: CGFloat
+    private let symbol: String
+
+    init(symbol: String, width: CGFloat, tip: String) {
+        self.symbol = symbol
+        self.width = width
+        super.init(frame: .zero)
+        toolTip = tip
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func drawIcon(in r: NSRect, color: NSColor) {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
             .applying(.init(paletteColors: [color]))
         guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?.withSymbolConfiguration(config) else { return }
         let sz = img.size
-        img.draw(in: NSRect(x: ((bounds.width - sz.width) / 2).rounded(), y: ((bounds.height - sz.height) / 2).rounded(),
+        img.draw(in: NSRect(x: (r.midX - sz.width / 2).rounded(), y: (r.midY - sz.height / 2).rounded(),
                             width: sz.width, height: sz.height))
     }
 }

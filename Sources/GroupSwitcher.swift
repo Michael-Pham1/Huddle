@@ -56,13 +56,10 @@ enum GroupIcon {
 }
 
 /// One group in a bar's group switcher. Click to go to that group; right-click to pick its icon. The bar's
-/// own group is highlighted. Like everything on the bar, clicking it mustn't bring the bar to the front.
-final class GroupSwitchButton: NSView {
+/// own group is highlighted.
+final class GroupSwitchButton: BarIconButton {
     weak var group: TabGroup?
-    var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
-    var onClick: (() -> Void)?
     var menuProvider: (() -> NSMenu)?
-    private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
 
     init(group: TabGroup) {
         self.group = group
@@ -70,22 +67,13 @@ final class GroupSwitchButton: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
-    }
-    override func mouseEntered(with event: NSEvent) { hovering = true }
-    override func mouseExited(with event: NSEvent) { hovering = false }
     override func mouseDown(with event: NSEvent) {
-        NSApp.preventWindowOrdering()
+        super.mouseDown(with: event)
         if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
     }
     override func mouseUp(with event: NSEvent) {
-        guard !event.modifierFlags.contains(.control), bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
-        onClick?()
+        guard !event.modifierFlags.contains(.control) else { return }
+        super.mouseUp(with: event)
     }
     override func rightMouseDown(with event: NSEvent) {
         NSApp.preventWindowOrdering()
@@ -93,15 +81,8 @@ final class GroupSwitchButton: NSView {
         if let m = menuProvider?() { popUpBarMenu(m, at: point) }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        if selected || hovering {
-            NSColor.labelColor.withAlphaComponent(selected ? 0.18 : 0.08).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
-        }
+    override func drawIcon(in r: NSRect, color: NSColor) {
         guard let g = group else { return }
-        let side = min(16, bounds.width - 8, bounds.height - 8)
-        let r = NSRect(x: ((bounds.width - side) / 2).rounded(), y: ((bounds.height - side) / 2).rounded(), width: side, height: side)
-        GroupIcon.draw(symbol: g.symbol, letter: GroupIcon.letter(g), in: r,
-                       color: selected ? .labelColor : .secondaryLabelColor)
+        GroupIcon.draw(symbol: g.symbol, letter: GroupIcon.letter(g), in: r, color: color)
     }
 }
