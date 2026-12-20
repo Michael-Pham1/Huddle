@@ -285,13 +285,14 @@ struct BarFrame: Equatable {
 
 /// Where everything in a sidebar goes, inside the part of the panel it shows in (container coordinates, y up):
 /// the group's name (if it has one), a row per tab, "Add Window", then at the bottom the group switcher and
-/// the width buttons, each a row with a small header when names show, or stacked in the icons-only strip.
+/// the width buttons. Those are two vertical lists in every mode, each under a divider band whose line
+/// carries its header ("GROUPS ────") when names show, so strip and expanded have the same height.
 struct SidebarLayout: Equatable {
-    /// Room above and below the switcher, with its line halfway.
+    /// A divider band above each footer list, with its line halfway.
     static let switcherPad: CGFloat = 17
-    /// The "Groups" and "Tab Size" headers over the button rows.
-    static let headerHeight: CGFloat = 15
-    /// The width and switcher buttons, and the space between them.
+    /// The "Groups" and "Tab Size" headers on the lines.
+    static let headerHeight: CGFloat = 11
+    /// The width and switcher buttons' rows, and the space between them.
     static let buttonSize: CGFloat = 28
     static let buttonGap: CGFloat = 2
     /// Rows stop 8 pt short of the window's edge, so its resize zone can't take their clicks.
@@ -317,14 +318,15 @@ struct SidebarLayout: Equatable {
     var nameDivider: CGRect?
     /// "Add Window", as tall as a row.
     var add = CGRect.zero
+    /// The footer's rows: a 28 pt square in the icons-only strip, the full row width when names show.
     var sizeButtons: [CGRect] = []
-    /// Nil in the icons-only strip (no headers there), or with no switcher for the groups header.
+    var switcher: [CGRect] = []
+    /// The line above the width buttons (always), and above the switcher (nil without one).
+    var sizeDivider = CGRect.zero
+    var switcherDivider: CGRect?
+    /// The headers on those lines; nil in the icons-only strip (just the line there), or without a switcher.
     var sizeHeader: CGRect?
     var groupsHeader: CGRect?
-    var switcher: [CGRect] = []
-    /// The lines above and below the switcher; nil without a switcher.
-    var switcherDivider: CGRect?
-    var sizeDivider: CGRect?
 
     /// The row for tab `i`.
     func slot(_ i: Int) -> CGRect {
@@ -334,8 +336,10 @@ struct SidebarLayout: Equatable {
     /// - Parameters:
     ///   - area: the part of the panel the sidebar shows in (its shown width, at the panel's outer edge).
     ///   - expanding: laid out wide for hover-expand, over the window.
+    ///   - headerWidths: the "Groups" and "Tab Size" headers' text widths.
     static func compute(area a: CGRect, placement: TabPlacement, tabCount: Int, hasName: Bool, expanding: Bool,
-                        switcherCount: Int, sizeButtonCount: Int, gap: CGFloat) -> SidebarLayout {
+                        switcherCount: Int, sizeButtonCount: Int, headerWidths: (groups: CGFloat, size: CGFloat),
+                        gap: CGFloat) -> SidebarLayout {
         var l = SidebarLayout()
         l.gap = gap
         let iconOnly = a.width < sidebarMinNamed
@@ -356,19 +360,11 @@ struct SidebarLayout: Equatable {
         // "Add Window" is as tall as an app row, so its hover fill is the same squarish shape.
         var addH: CGFloat = 40
         var h: CGFloat = 40
-        // The width buttons at the bottom: stacked in the icons-only strip (and kept that tall while it's
-        // expanded, so the rows don't move), side by side otherwise.
+        // The footer, bottom up: the width buttons, a divider band, then (with two or more groups) the
+        // switcher and another band. The same height in every mode, so nothing moves when the strip expands.
         let bs = buttonSize, bGap = buttonGap
-        let stacked = iconOnly || expanding
-        let nb = CGFloat(sizeButtonCount)
-        // Side by side, each row of buttons has a small header over it ("Groups", "Tab Size"). The stacked
-        // height reserved while expanded already has room for them.
-        let hh = headerHeight
-        let sizeH = stacked ? nb * bs + (nb - 1) * bGap : bs + hh
-        // The group switcher, above the width buttons: stacked like them, or one row (with a line above it).
-        let ns = CGFloat(switcherCount)
-        let switcherH = ns == 0 ? 0 : (stacked ? ns * bs + (ns - 1) * bGap : bs + hh) + 2 * switcherPad
-        let footer = sizeH + 8 + switcherH
+        func listHeight(_ n: Int) -> CGFloat { n == 0 ? 0 : CGFloat(n) * bs + CGFloat(n - 1) * bGap }
+        let footer = listHeight(sizeButtonCount) + 8 + switcherPad + (switcherCount == 0 ? 0 : listHeight(switcherCount) + switcherPad)
         // Lots of tabs: rows get shorter rather than running off the bottom (no scrolling for now).
         let avail = y - 8 - addH - gap - footer
         if n > 0, n * (h + gap) > avail { h = max(30, floor(avail / n - gap)) }
@@ -393,37 +389,37 @@ struct SidebarLayout: Equatable {
             l.nameDivider = CGRect(x: rowX + 6, y: plusY - 7, width: max(0, rowW - 12), height: 1)
             l.name = CGRect(x: rowX, y: plusY - 12 - nh, width: rowW, height: nh)
         }
-        let k = nb
-        let rowLeft = iconOnly ? rowX + (rowW - bs) / 2 : rowX + (rowW - k * bs - (k - 1) * bGap) / 2
-        l.sizeButtons = (0..<sizeButtonCount).map { i in
-            iconOnly
-                ? CGRect(x: rowLeft, y: a.minY + 8 + (k - 1 - CGFloat(i)) * (bs + bGap), width: bs, height: bs)
-                : CGRect(x: rowLeft + CGFloat(i) * (bs + bGap), y: a.minY + 8, width: bs, height: bs)
-        }
-        // Headers over the rows of buttons, lined up with the dividers. None in the icons-only strip.
-        let headerX = (rowX + 6).rounded(), headerW = max(0, rowW - 12)
-        if !iconOnly { l.sizeHeader = CGRect(x: headerX, y: a.minY + 8 + bs + 1, width: headerW, height: hh - 2) }
-        // The switcher: above the width buttons as they're laid out now (stacked in the strip), with a line
-        // between them.
-        if switcherCount > 0 {
-            let sizeTop = a.minY + 8 + (iconOnly ? k * bs + (k - 1) * bGap : bs + hh)
-            let base = sizeTop + switcherPad
-            let m = ns
-            // A row that doesn't fit gets smaller buttons.
-            let sb = iconOnly ? bs : min(bs, floor((rowW - (m - 1) * bGap) / m))
-            let left = iconOnly ? rowX + (rowW - sb) / 2 : rowX + (rowW - m * sb - (m - 1) * bGap) / 2
-            l.switcher = (0..<switcherCount).map { i in
-                iconOnly
-                    ? CGRect(x: left, y: base + (m - 1 - CGFloat(i)) * (sb + bGap), width: sb, height: sb)
-                    : CGRect(x: left + CGFloat(i) * (sb + bGap), y: base, width: sb, height: sb)
+        // Each list: rows top down from its band's bottom edge. Icons only, a square centred in the row;
+        // with names, the whole row, so the fill spans it like a tab row's.
+        func list(_ n: Int, top: CGFloat) -> [CGRect] {
+            (0..<n).map { i in
+                let y = top - CGFloat(i + 1) * bs - CGFloat(i) * bGap
+                return iconOnly ? CGRect(x: rowX + (rowW - bs) / 2, y: y, width: bs, height: bs)
+                                : CGRect(x: rowX, y: y, width: rowW, height: bs)
             }
-            if !iconOnly { l.groupsHeader = CGRect(x: headerX, y: base + sb + 1, width: headerW, height: hh - 2) }
-            let top = iconOnly ? base + m * (sb + bGap) - bGap : base + sb + hh
-            let lw = iconOnly ? sb - 8 : max(0, rowW - 12)
-            let lx = (rowX + (rowW - lw) / 2).rounded()
-            let mid = (switcherPad / 2).rounded(.down)
-            l.switcherDivider = CGRect(x: lx, y: top + mid, width: lw, height: 1)
-            l.sizeDivider = CGRect(x: lx, y: sizeTop + mid, width: lw, height: 1)
+        }
+        // A band's line, at its middle: short and centred in the strip; with names, after the header at the
+        // left, running to the right end.
+        func band(bottom: CGFloat, headerWidth: CGFloat) -> (line: CGRect, header: CGRect?) {
+            let mid = bottom + (switcherPad / 2).rounded(.down)
+            if iconOnly {
+                let lw = bs - 8
+                return (CGRect(x: (rowX + (rowW - lw) / 2).rounded(), y: mid, width: lw, height: 1), nil)
+            }
+            let header = CGRect(x: (rowX + 6).rounded(), y: (mid + 0.5 - headerHeight / 2).rounded(),
+                                width: headerWidth.rounded(.up), height: headerHeight)
+            let lx = header.maxX + 4
+            return (CGRect(x: lx, y: mid, width: max(0, rowX + rowW - 6 - lx), height: 1), header)
+        }
+        let sizeTop = a.minY + 8 + listHeight(sizeButtonCount)
+        l.sizeButtons = list(sizeButtonCount, top: sizeTop)
+        (l.sizeDivider, l.sizeHeader) = band(bottom: sizeTop, headerWidth: headerWidths.size)
+        if switcherCount > 0 {
+            let top = sizeTop + switcherPad + listHeight(switcherCount)
+            l.switcher = list(switcherCount, top: top)
+            let b = band(bottom: top, headerWidth: headerWidths.groups)
+            l.switcherDivider = b.line
+            l.groupsHeader = b.header
         }
         return l
     }

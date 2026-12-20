@@ -50,14 +50,14 @@ final class TabBar: NSPanel {
     private let nameDivider = FillView()     // expanded: the line between the last row and the group's name
     var nameField: NSTextField?              // renaming the group in place, over its name (TabBar+Rename.swift)
     let nameBox = FillView()                 // the field's rounded background, with room around the text
-    /// At the sidebar's bottom: switch between icons only and names with window titles.
+    /// At the sidebar's bottom, stacked: switch between icons only (Compact) and names with window titles (Wide).
     private let sizeButtons = [
-        SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, tip: "Icons only"),
-        SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, tip: "Names and window titles"),
+        SidebarSizeButton(symbol: "square.grid.2x2", width: sidebarIconsOnly, label: "Compact", tip: "Compact: icons only"),
+        SidebarSizeButton(symbol: "text.alignleft", width: sidebarMinTitles, label: "Wide", tip: "Wide: names and window titles"),
     ]
     /// The group switcher: every group, in the menu's order, this bar's own highlighted. Shown with two or
-    /// more groups. Top bar: after the group's name, before the tabs. Sidebar: at the bottom above the width
-    /// buttons, in a row when wide and stacked in the icons-only strip.
+    /// more groups. Top bar: square icons after the group's name, before the tabs. Sidebar: stacked at the
+    /// bottom above the width buttons, each row labelled with the group's name when names show.
     private var switchButtons: [GroupSwitchButton] = []
     private struct SwitcherItem: Equatable {
         let id: UUID
@@ -66,13 +66,16 @@ final class TabBar: NSPanel {
     }
     private var switcherItems: [SwitcherItem] = []
     private let switcherDivider = FillView()
-    private let sizeDivider = FillView()         // sidebar: between the switcher and the width buttons
-    /// Sidebar with names showing (wide, or expanded on hover): what the two button rows at the bottom are.
-    private let groupsHeader = TabBar.footerHeader("Groups")
-    private let sizeHeader = TabBar.footerHeader("Tab Size")
+    private let sizeDivider = FillView()         // sidebar: the line above the width buttons
+    /// Sidebar with names showing (wide, or expanded on hover): what the two lists at the bottom are, on the
+    /// lines above them ("GROUPS ────"). The icons-only strip shows just the lines.
+    private let groupsHeader = TabBar.footerHeader("GROUPS")
+    private let sizeHeader = TabBar.footerHeader("TAB SIZE")
+    /// Measured once, for SidebarLayout (it runs on every hover-expand frame).
+    private lazy var headerWidths = (groups: groupsHeader.intrinsicContentSize.width, size: sizeHeader.intrinsicContentSize.width)
     private static func footerHeader(_ text: String) -> NSTextField {
         let l = NSTextField(labelWithString: text)
-        l.font = .systemFont(ofSize: 10, weight: .semibold)
+        l.font = .systemFont(ofSize: 9, weight: .semibold)
         l.textColor = .secondaryLabelColor
         l.isHidden = true
         return l
@@ -161,7 +164,8 @@ final class TabBar: NSPanel {
         container.addSubview(sizeHeader)
         for b in sizeButtons {
             b.isHidden = true
-            b.onClick = { [weak self] w in
+            let w = b.width
+            b.onClick = { [weak self] in
                 guard let g = self?.group else { return }
                 Huddle.shared.setSidebarWidth(g, w)
             }
@@ -273,6 +277,7 @@ final class TabBar: NSPanel {
         switchButtons.forEach { $0.removeFromSuperview() }
         switchButtons = zip(all, switcherItems).map { other, item in
             let b = GroupSwitchButton(group: other)
+            b.label = item.name
             b.selected = other === g
             b.toolTip = other === g ? "\(item.name) (this group)" : "Go to \(item.name)  ⌘⇧J / ⌘⇧K"
             if other !== g { b.onClick = { [weak other] in if let other { Huddle.shared.goTo(other) } } }
@@ -581,7 +586,7 @@ final class TabBar: NSPanel {
     private func layoutVertical() {
         let l = SidebarLayout.compute(area: sideArea(), placement: placement, tabCount: tabViews.count,
                                       hasName: nameView != nil, expanding: expanding, switcherCount: switchButtons.count,
-                                      sizeButtonCount: sizeButtons.count, gap: gap)
+                                      sizeButtonCount: sizeButtons.count, headerWidths: headerWidths, gap: gap)
         side = l
         if let nameView {
             nameView.isHidden = l.name == nil
@@ -601,20 +606,26 @@ final class TabBar: NSPanel {
         if let nameField {
             if let nameView, !nameView.isHidden { placeNameField(nameField, over: nameView) } else { endRename(save: true) }
         }
+        // The footer: icons only in the strip, labelled rows with names showing.
+        let style: BarIconButton.Style = l.iconOnly ? .icon : .row(iconStrip: l.iconStrip)
         let current = sideWidth < sidebarMinTitles ? 0 : 1
         for (i, b) in sizeButtons.enumerated() {
             b.isHidden = false
             b.selected = i == current
+            b.style = style
             b.frame = l.sizeButtons[i]
+        }
+        for (b, r) in zip(switchButtons, l.switcher) {
+            b.style = style
+            b.frame = r
         }
         sizeHeader.isHidden = l.sizeHeader == nil
         if let r = l.sizeHeader { sizeHeader.frame = r }
         groupsHeader.isHidden = l.groupsHeader == nil
         if let r = l.groupsHeader { groupsHeader.frame = r }
-        sizeDivider.isHidden = l.sizeDivider == nil
-        if let r = l.sizeDivider { sizeDivider.frame = r }
+        sizeDivider.isHidden = false
+        sizeDivider.frame = l.sizeDivider
         if let r = l.switcherDivider { switcherDivider.frame = r }
-        for (b, r) in zip(switchButtons, l.switcher) { b.frame = r }
     }
 
     private func layoutHorizontal() {
@@ -645,6 +656,7 @@ final class TabBar: NSPanel {
         }
         if !switchButtons.isEmpty {
             for b in switchButtons {
+                b.style = .icon
                 b.frame = NSRect(x: x, y: y, width: h, height: h)
                 x += h + gap
             }

@@ -91,22 +91,31 @@ final class BadgeView: NSView {
 
 final class FlippedView: NSView { override var isFlipped: Bool { true } }
 
-/// One of the sidebar's three width buttons (icons only, names, names and titles). Like everything on the
-/// bar, clicking it mustn't bring the bar to the front (see `BarContent`).
-final class SidebarSizeButton: NSView {
-    let width: CGFloat
+/// A small button on the bar that draws an icon over a rounded fill (stronger when selected, faint on hover):
+/// the sidebar's width buttons and the group switcher. In a sidebar with names showing it's a row with its
+/// label beside the icon, lined up with the tab rows. Subclasses draw the icon. Like everything on the bar,
+/// clicking it mustn't bring the bar to the front (see `BarContent`).
+class BarIconButton: NSView {
+    enum Style: Equatable {
+        /// Just the icon, centred: the top bar and the icons-only strip.
+        case icon
+        /// Icon and label. `iconStrip` > 0 (expanded on hover): the icon stays centred in the strip's column
+        /// and the label starts just past it, like `TabView`'s rows; 0: where a wide sidebar's rows have them.
+        case row(iconStrip: CGFloat)
+    }
+    var style = Style.icon { didSet { if style != oldValue { needsDisplay = true } } }
+    var label = "" { didSet { if label != oldValue { needsDisplay = true } } }
     var selected = false { didSet { if selected != oldValue { needsDisplay = true } } }
-    var onClick: ((CGFloat) -> Void)?
-    private let symbol: String
+    var onClick: (() -> Void)?
     private var hovering = false { didSet { if hovering != oldValue { needsDisplay = true } } }
 
-    init(symbol: String, width: CGFloat, tip: String) {
-        self.symbol = symbol
-        self.width = width
-        super.init(frame: .zero)
-        toolTip = tip
-    }
-    required init?(coder: NSCoder) { fatalError() }
+    private static let labelFont = NSFont.systemFont(ofSize: 11)
+    private static let labelHeight = ceil(labelFont.ascender - labelFont.descender + labelFont.leading)
+    private static let labelStyle: NSParagraphStyle = {
+        let p = NSMutableParagraphStyle()
+        p.lineBreakMode = .byTruncatingTail
+        return p
+    }()
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
@@ -119,8 +128,11 @@ final class SidebarSizeButton: NSView {
     override func mouseExited(with event: NSEvent) { hovering = false }
     override func mouseDown(with event: NSEvent) { NSApp.preventWindowOrdering() }
     override func mouseUp(with event: NSEvent) {
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?(width) }
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
     }
+
+    /// Draws the icon to fit in `r` (a square of at most 16 pt).
+    func drawIcon(in r: NSRect, color: NSColor) {}
 
     override func draw(_ dirtyRect: NSRect) {
         if selected || hovering {
@@ -128,11 +140,43 @@ final class SidebarSizeButton: NSView {
             NSBezierPath(roundedRect: bounds, xRadius: tabRadius, yRadius: tabRadius).fill()
         }
         let color: NSColor = selected ? .labelColor : .secondaryLabelColor
+        let side = max(0, min(16, bounds.width - 8, bounds.height - 8))
+        let y = ((bounds.height - side) / 2).rounded()
+        guard case .row(let strip) = style else {
+            drawIcon(in: NSRect(x: ((bounds.width - side) / 2).rounded(), y: y, width: side, height: side), color: color)
+            return
+        }
+        // The same spots as "Add Window" in `TabView`: the icon centred in the strip's column, or in a 26 pt
+        // slot 8 pt in; the label 4 pt past the column, or 8 pt past the slot.
+        let iconMid = strip > 0 ? strip / 2 : 8 + 13
+        drawIcon(in: NSRect(x: (iconMid - side / 2).rounded(), y: y, width: side, height: side), color: color)
+        let x = strip > 0 ? strip + 4 : 8 + 26 + 8
+        let lh = Self.labelHeight
+        (label as NSString).draw(in: NSRect(x: x, y: ((bounds.height - lh) / 2).rounded(), width: max(0, bounds.width - x - 8), height: lh),
+                                 withAttributes: [.font: Self.labelFont, .foregroundColor: color, .paragraphStyle: Self.labelStyle])
+    }
+}
+
+/// One of the sidebar's two width buttons: Compact (icons only) or Wide (names and window titles).
+final class SidebarSizeButton: BarIconButton {
+    let width: CGFloat
+    private let symbol: String
+
+    init(symbol: String, width: CGFloat, label: String, tip: String) {
+        self.symbol = symbol
+        self.width = width
+        super.init(frame: .zero)
+        self.label = label
+        toolTip = tip
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func drawIcon(in r: NSRect, color: NSColor) {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
             .applying(.init(paletteColors: [color]))
         guard let img = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip)?.withSymbolConfiguration(config) else { return }
         let sz = img.size
-        img.draw(in: NSRect(x: ((bounds.width - sz.width) / 2).rounded(), y: ((bounds.height - sz.height) / 2).rounded(),
+        img.draw(in: NSRect(x: (r.midX - sz.width / 2).rounded(), y: (r.midY - sz.height / 2).rounded(),
                             width: sz.width, height: sz.height))
     }
 }
