@@ -456,7 +456,8 @@ do {
               expanding: Bool = false, switcher: Int = 0) -> SidebarLayout {
         let x: CGFloat = p == .right ? 400 - width : 0
         return SidebarLayout.compute(area: CGRect(x: x, y: 0, width: width, height: height), placement: p, tabCount: tabs,
-                                     hasName: name, expanding: expanding, switcherCount: switcher, sizeButtonCount: 2, gap: 2)
+                                     hasName: name, expanding: expanding, switcherCount: switcher, sizeButtonCount: 2,
+                                     headerWidths: (groups: 40, size: 45.5), gap: 2)
     }
 
     // A wide sidebar with a name: the name on top, then rows 40 tall and 2 apart, then "Add Window".
@@ -468,23 +469,34 @@ do {
     same(wide.slot(2), CGRect(x: 6, y: 636, width: 146, height: 40), "wide: third row")
     same(wide.add, CGRect(x: 6, y: 594, width: 146, height: 40), "wide: Add Window under the rows, as tall as one")
     check(wide.nameDivider == nil, "wide: no line under the rows")
-    // Width buttons side by side with a header, no switcher.
-    same(wide.sizeButtons[0], CGRect(x: 50, y: 8, width: 28, height: 28), "wide: first width button")
-    same(wide.sizeButtons[1], CGRect(x: 80, y: 8, width: 28, height: 28), "wide: second width button beside it")
-    same(wide.sizeHeader ?? .null, CGRect(x: 12, y: 37, width: 134, height: 13), "wide: Tab Size header over the buttons")
-    check(wide.groupsHeader == nil && wide.switcher.isEmpty && wide.switcherDivider == nil && wide.sizeDivider == nil,
+    // The width buttons: a vertical list of full-width rows, under a line carrying the "Tab Size" header.
+    same(wide.sizeButtons[0], CGRect(x: 6, y: 38, width: 146, height: 28), "wide: Compact on top, a full row")
+    same(wide.sizeButtons[1], CGRect(x: 6, y: 8, width: 146, height: 28), "wide: Wide under it")
+    same(wide.sizeHeader ?? .null, CGRect(x: 12, y: 69, width: 46, height: 11), "wide: Tab Size header on the line")
+    same(wide.sizeDivider, CGRect(x: 62, y: 74, width: 84, height: 1), "wide: the line runs on after the header")
+    check(wide.groupsHeader == nil && wide.switcher.isEmpty && wide.switcherDivider == nil,
           "wide: nothing for a switcher without one")
     check(!side(width: 130).showsSubtitles && !side(width: 130).iconOnly, "130 pt: names without titles")
     check(side(width: 160, name: false).name == nil && side(width: 160, name: false).tabsTop == 792, "no name: rows start at the top")
 
-    // A switcher in a row, between two lines, with its own header.
+    // A switcher: stacked above the width buttons like them, under its own line and header.
     let sw = side(width: 160, switcher: 3)
-    same(sw.switcher[0], CGRect(x: 35, y: 68, width: 28, height: 28), "wide switcher: first button")
-    same(sw.switcher[2], CGRect(x: 95, y: 68, width: 28, height: 28), "wide switcher: in one row")
-    same(sw.groupsHeader ?? .null, CGRect(x: 12, y: 97, width: 134, height: 13), "wide switcher: Groups header over it")
-    same(sw.switcherDivider ?? .null, CGRect(x: 12, y: 119, width: 134, height: 1), "wide switcher: line above")
-    same(sw.sizeDivider ?? .null, CGRect(x: 12, y: 59, width: 134, height: 1), "wide switcher: line between it and the width buttons")
-    same(side(width: 160, switcher: 7).switcher[0].width, 19, "a switcher row that doesn't fit gets smaller buttons")
+    same(sw.switcher[0], CGRect(x: 6, y: 143, width: 146, height: 28), "wide switcher: first group on top, a full row")
+    same(sw.switcher[2], CGRect(x: 6, y: 83, width: 146, height: 28), "wide switcher: stacked")
+    same(sw.switcherDivider ?? .null, CGRect(x: 56, y: 179, width: 90, height: 1), "wide switcher: line above, after the header")
+    same(sw.groupsHeader ?? .null, CGRect(x: 12, y: 174, width: 40, height: 11), "wide switcher: Groups header on the line")
+    same(sw.sizeDivider, wide.sizeDivider, "wide switcher: the width buttons' line stays put")
+    for (header, line) in [(sw.groupsHeader!, sw.switcherDivider!), (sw.sizeHeader!, sw.sizeDivider)] {
+        same(header.midY, line.midY, "header and line share a midline")
+        check(line.minX >= header.maxX, "the line starts after the header")
+    }
+    // Many groups still stack at 28 pt; the tab rows shrink, never under 30 pt.
+    let seven = side(width: 160, height: 600, tabs: 5, switcher: 7)
+    check(seven.switcher.allSatisfy { $0.height == 28 && $0.width == 146 }, "7 groups: full rows, 28 pt")
+    same(seven.switcher[0].minY - seven.switcher[1].minY, 30, "7 groups: 2 pt apart")
+    check(seven.rowH < 40 && seven.rowH >= 30, "7 groups: tab rows shrink, not under 30 pt (\(seven.rowH))")
+    check(seven.add.minY > seven.switcherDivider!.maxY, "7 groups: Add Window stays above the switcher's line")
+    same(side(width: 160, height: 600, tabs: 14, switcher: 7).rowH, 30, "7 groups and 14 tabs: rows stop at 30 pt")
 
     // The icons-only strip: rows keep the strip's size at the outer edge, buttons stacked, no headers or name.
     for p in [TabPlacement.left, .right] {
@@ -496,6 +508,22 @@ do {
         same(strip.sizeButtons[1].minY, 8, "strip \(p): second width button at the bottom")
         same(strip.switcher[0], CGRect(x: x0 + (p == .left ? 11 : 13), y: 113, width: 28, height: 28), "strip \(p): switcher stacked")
         same(strip.switcherDivider ?? .null, CGRect(x: x0 + (p == .left ? 15 : 17), y: 149, width: 20, height: 1), "strip \(p): short line above")
+        same(strip.sizeDivider, CGRect(x: x0 + (p == .left ? 15 : 17), y: 74, width: 20, height: 1), "strip \(p): short line over the width buttons")
+        // Expanded: the same rows, only wider; the icons-only rows' squares sit in them.
+        let ex = side(width: sidebarExpanded, p, expanding: true, switcher: 2)
+        for (e, s) in zip(ex.sizeButtons + ex.switcher, strip.sizeButtons + strip.switcher) {
+            check(e.minY == s.minY && e.height == s.height, "expanded \(p): footer row at the strip's height (\(e) vs \(s))")
+            check(e.minX <= s.minX && e.maxX >= s.maxX && e.width == ex.rowW, "expanded \(p): footer row spans the row")
+        }
+        same(ex.sizeDivider.midY, strip.sizeDivider.midY, "expanded \(p): the lines stay put")
+        same(ex.switcherDivider!.midY, strip.switcherDivider!.midY, "expanded \(p): the lines stay put")
+        check(ex.groupsHeader != nil && ex.sizeHeader != nil, "expanded \(p): headers on the lines")
+        same(ex.sizeHeader!.minX, ex.rowX + 6, "expanded \(p): header at the row's left")
+        // A wide sidebar: the same vertical list as expanded.
+        let wideP = side(width: 160, p, switcher: 2)
+        check(wideP.switcher.count == 2 && wideP.switcher[0].minY > wideP.switcher[1].minY
+              && wideP.switcher[0].width == wideP.rowW && wideP.switcher[0].minX == wideP.rowX, "wide \(p): switcher a vertical list")
+        same(wideP.switcher[1].minY, ex.switcher[1].minY, "wide \(p): same footer heights as expanded")
         // Dragged wider but still icons only: the rows stay strip-sized at the outer edge.
         let dragged = side(width: 100, p)
         same(dragged.slot(0), CGRect(x: (p == .right ? 300 : 0) + (p == .left ? 6 : 8 + 86 - 38), y: 752, width: 38, height: 40),
@@ -507,7 +535,7 @@ do {
     same(many.rowH, 30, "14 tabs: rows shrink to fit")
     same(many.add.height, many.rowH, "14 tabs: Add Window shrinks with them")
     same(side(width: 160, height: 600, tabs: 40).rowH, 30, "40 tabs: rows stop at 30 pt")
-    same(side(width: 160, height: 600, tabs: 12).rowH, 36, "12 tabs: rows a little shorter")
+    same(side(width: 160, height: 600, tabs: 12).rowH, 33, "12 tabs: rows a little shorter")
 
     // Expanded on hover: rows keep the strip's spots (no name above), the name moves below with a line.
     let ex = side(width: sidebarExpanded, tabs: 3, expanding: true, switcher: 2)
@@ -517,7 +545,11 @@ do {
     same(ex.rowH, strip.rowH, "expanded: rows as tall as the strip's")
     same(ex.nameDivider ?? .null, CGRect(x: 12, y: 619, width: ex.rowW - 12, height: 1), "expanded: a line under Add Window")
     same(ex.name ?? .null, CGRect(x: 6, y: 586, width: ex.rowW, height: 28), "expanded: the name below the line")
-    check(ex.sizeHeader != nil && ex.groupsHeader != nil, "expanded: headers over the button rows")
+    // One group (no switcher): the width buttons still have their line; the rows keep the strip's spots.
+    let lone = side(width: sidebarExpanded, tabs: 3, expanding: true), loneStrip = side(width: 52, tabs: 3)
+    check(lone.switcherDivider == nil && lone.groupsHeader == nil && lone.sizeHeader != nil, "one group: just the Tab Size line")
+    same(lone.sizeDivider.midY, loneStrip.sizeDivider.midY, "one group: the line in the strip's band")
+    same(lone.tabsTop, loneStrip.tabsTop, "one group: rows start where the strip's do")
     let crowded = side(width: sidebarExpanded, height: 500, tabs: 10, expanding: true, switcher: 2)
     same(crowded.rowH, side(width: 52, height: 500, tabs: 10, switcher: 2).rowH,
          "expanded: rows shrink like the strip's (stacked buttons' height reserved)")
