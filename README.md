@@ -113,3 +113,7 @@ Needs the Xcode command line tools.
 
 `./release.sh --publish` also uploads the DMG as a GitHub release. The version comes from `Info.plist`. The icon, the
 images above and the installer window are drawn in code by `./assets/make.sh`, with `visuals` or `dmg` for the last two.
+
+## License
+
+[MIT](LICENSE)
