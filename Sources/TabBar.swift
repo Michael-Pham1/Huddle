@@ -742,8 +742,9 @@ final class TabBar: NSPanel {
         guard let g = group, let id = t.tabID, let tab = g.tab(id) else { return }
         if dragOff {
             Huddle.shared.remove(tab, from: g)
-        } else if dragTo != dragFrom {
-            Huddle.shared.moveTab(g, from: dragFrom, to: dragTo)
+        } else if dragTo != dragFrom, let from = g.tabs.firstIndex(of: tab) {
+            // By the tab, not `dragFrom`: another one may have closed during the drag.
+            Huddle.shared.moveTab(g, from: from, to: min(dragTo, g.tabs.count - 1))
         } else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.15
