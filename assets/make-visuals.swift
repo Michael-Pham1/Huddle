@@ -1,5 +1,5 @@
 // Draws the README visuals (mock scenes in Huddle's style, placeholder content only) into the folder given.
-// Run from the repo root: ./assets/make.sh visuals
+// Run from the repo root: ./assets/make.sh visuals (or "dmg" for the installer window's background)
 import AppKit
 
 // Top-left coordinates (flipped context), points; rendered at 2x.
@@ -81,11 +81,10 @@ func window(_ r: CGRect, accent: UInt32, rows: Int = 7, lights: Bool = true, rad
 struct Tab { var app: String; var name: String; var sub: String = ""; var badge: String? = nil }
 let groupIcons = ["briefcase.fill", "bubble.left.and.bubble.right.fill"]
 /// The group switcher: one square per group, the bar's own highlighted.
-func switcher(_ origin: CGPoint, size: CGFloat, current: Int, vertical: Bool = false) -> CGRect {
+func switcher(_ origin: CGPoint, size: CGFloat, current: Int) -> CGRect {
     var last = CGRect.zero
     for (i, s) in groupIcons.enumerated() {
-        let r = vertical ? CGRect(x: origin.x, y: origin.y + CGFloat(i) * (size + 4), width: size, height: size)
-                         : CGRect(x: origin.x + CGFloat(i) * (size + 4), y: origin.y, width: size, height: size)
+        let r = CGRect(x: origin.x + CGFloat(i) * (size + 4), y: origin.y, width: size, height: size)
         if i == current { fill(r, 8, rgb(0xFFFFFF, 0.2)) }
         symbol(s, r.insetBy(dx: size * 0.24, dy: size * 0.24), rgb(0xFFFFFF, i == current ? 1 : 0.7))
         last = r
@@ -109,7 +108,7 @@ func topBar(_ r: CGRect, name: String, tabs: [Tab], active: Int) {
     }
     symbol("plus", CGRect(x: r.maxX - 30, y: r.midY - 7, width: 14, height: 14), rgb(0xFFFFFF, 0.8))
 }
-/// Sidebar with titles: name, rows (icon, name, window title), Add App, group switcher, width buttons.
+/// Sidebar with titles: name, rows (icon, name, window title), Add Window, group switcher, width buttons.
 func sidebar(_ r: CGRect, name: String, tabs: [Tab], active: Int) {
     glass(r, 16)
     text(name, CGPoint(x: r.minX + 16, y: r.minY + 26), 14, .bold)
@@ -123,18 +122,23 @@ func sidebar(_ r: CGRect, name: String, tabs: [Tab], active: Int) {
     }
     let add = CGRect(x: r.minX + 6, y: r.minY + 48 + CGFloat(tabs.count) * 46, width: r.width - 12, height: 36)
     symbol("plus", CGRect(x: add.minX + 14, y: add.midY - 7, width: 14, height: 14), rgb(0xFFFFFF, 0.75))
-    text("Add App", CGPoint(x: add.minX + 42, y: add.midY), 12, .regular, rgb(0xFFFFFF, 0.75))
-    // Footer: divider, switcher row, divider, width buttons.
-    let wb = CGRect(x: r.minX, y: r.maxY - 44, width: r.width, height: 32)
-    fill(CGRect(x: r.minX + 14, y: wb.minY - 9, width: r.width - 28, height: 1), 0.5, rgb(0xFFFFFF, 0.3))
-    let s: CGFloat = 26
-    _ = switcher(CGPoint(x: r.midX - s - 2, y: wb.minY - 9 - 9 - s), size: s, current: 1)
-    fill(CGRect(x: r.minX + 14, y: wb.minY - 9 - 18 - s - 9, width: r.width - 28, height: 1), 0.5, rgb(0xFFFFFF, 0.3))
-    for (i, sym) in ["sidebar.left", "list.bullet"].enumerated() {
-        let b = CGRect(x: r.midX - 34 + CGFloat(i) * 36, y: wb.minY, width: 32, height: 28)
-        if i == 1 { fill(b, 8, rgb(0xFFFFFF, 0.2)) }
-        symbol(sym, b.insetBy(dx: 8, dy: 7), rgb(0xFFFFFF, i == 1 ? 1 : 0.7))
+    text("Add Window", CGPoint(x: add.minX + 42, y: add.midY), 12, .regular, rgb(0xFFFFFF, 0.75))
+    // Footer: the group switcher and the width buttons, two labelled lists with their headers on the divider lines.
+    let h: CGFloat = 28
+    func list(_ header: String, _ items: [(symbol: String, label: String)], current: Int, top: CGFloat) {
+        text(header, CGPoint(x: r.minX + 14, y: top - 9), 9, .semibold, rgb(0xFFFFFF, 0.6))
+        let x = r.minX + 14 + textW(header, 9, .semibold) + 6
+        fill(CGRect(x: x, y: top - 9, width: r.maxX - 14 - x, height: 1), 0.5, rgb(0xFFFFFF, 0.3))
+        for (i, item) in items.enumerated() {
+            let row = CGRect(x: r.minX + 6, y: top + CGFloat(i) * (h + 2), width: r.width - 12, height: h), on = i == current
+            if on { fill(row, 8, rgb(0xFFFFFF, 0.2)) }
+            symbol(item.symbol, CGRect(x: row.minX + 14, y: row.midY - 7, width: 14, height: 14), rgb(0xFFFFFF, on ? 1 : 0.7))
+            text(item.label, CGPoint(x: row.minX + 42, y: row.midY), 12, on ? .medium : .regular, rgb(0xFFFFFF, on ? 1 : 0.75))
+        }
     }
+    let sizes = r.maxY - 8 - 2 * h - 2
+    list("TAB SIZE", [("square.grid.2x2", "Compact"), ("text.alignleft", "Wide")], current: 1, top: sizes)
+    list("GROUPS", [(groupIcons[0], "Work"), (groupIcons[1], "Chat")], current: 1, top: sizes - 17 - 2 * h - 2)
 }
 
 let work = [Tab(app: "Mail", name: "Mail", badge: "4"), Tab(app: "Calendar", name: "Calendar"), Tab(app: "Notes", name: "Notes"), Tab(app: "Reminders", name: "Reminders")]
@@ -149,18 +153,39 @@ func thumb(_ r: CGRect, accent: UInt32) {
     window(CGRect(x: 0, y: 0, width: 640, height: r.height / k), accent: accent, lights: false, radius: 14)
     NSGraphicsContext.restoreGraphicsState()
 }
-func render(_ name: String, _ size: CGSize, _ draw: () -> Void) {
-    let scale: CGFloat = 2
+func render(_ name: String, _ size: CGSize, scale: CGFloat = 2, corner: CGFloat = 18, _ draw: () -> Void) {
     let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale), bitsPerSample: 8,
                                samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     let cg = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
     cg.translateBy(x: 0, y: size.height * scale); cg.scaleBy(x: scale, y: -scale)
     NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
-    rr(CGRect(origin: .zero, size: size), 18).addClip()
+    rr(CGRect(origin: .zero, size: size), corner).addClip()
     draw()
     NSGraphicsContext.restoreGraphicsState()
     try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[1] + "/\(name).png"))
+}
+
+// The installer window's background, at 1x and 2x. The icons go at y 190, x 170 and 470 (see make.sh). Finder
+// draws their names in black or white with the system's appearance, so it's mid-toned to suit both.
+if CommandLine.arguments.count > 2, CommandLine.arguments[2] == "dmg" {
+    let size = CGSize(width: 640, height: 400)
+    for (name, scale) in [("dmg-background", 1), ("dmg-background@2x", 2)] as [(String, CGFloat)] {
+        render(name, size, scale: scale, corner: 0) {
+            NSGradient(starting: rgb(0xC9A2DA), ending: rgb(0xA27CC0))!.draw(in: CGRect(origin: .zero, size: size), angle: 70)
+            let title = "Drag Huddle into Applications"
+            text(title, CGPoint(x: 320 - textW(title, 20, .semibold) / 2, y: 58), 20, .semibold, rgb(0x2A0E3D))
+            let arrow = NSBezierPath()
+            arrow.move(to: CGPoint(x: 278, y: 190)); arrow.line(to: CGPoint(x: 360, y: 190))
+            arrow.move(to: CGPoint(x: 344, y: 174)); arrow.line(to: CGPoint(x: 361, y: 190)); arrow.line(to: CGPoint(x: 344, y: 206))
+            arrow.lineWidth = 6; arrow.lineCapStyle = .round; arrow.lineJoinStyle = .round
+            rgb(0xFFFFFF, 0.9).setStroke(); arrow.stroke()
+            for (i, line) in ["First launch: macOS will say it can't check Huddle.", "Open System Settings → Privacy & Security and click Open Anyway."].enumerated() {
+                text(line, CGPoint(x: 320 - textW(line, 12) / 2, y: 318 + CGFloat(i) * 18), 12, .regular, rgb(0x2A0E3D, 0.85))
+            }
+        }
+    }
+    exit(0)
 }
 
 let W: CGFloat = 900, H: CGFloat = 560
@@ -189,7 +214,7 @@ render("mission-control", .init(width: W, height: 400)) {
         thumb(r, accent: 0x8E8E93)
         appIcon(a, CGRect(x: r.midX - 14, y: r.maxY - 16, width: 28, height: 28))
     }
-    for (i, (name, tabs, accent)) in [("Work", work, UInt32(0x0A84FF)), ("Chat", chat, UInt32(0x34C759))].enumerated() {
+    for (i, (name, tabs, accent)) in [("Work", work, UInt32(0x0A84FF)), ("Chat", chat.filter { apps.contains($0.app) }, UInt32(0x34C759))].enumerated() {
         let r = CGRect(x: 500 + CGFloat(i) * 205, y: 120, width: 185, height: 150)
         thumb(r, accent: accent)
         let bar = CGRect(x: r.minX, y: r.minY - 22, width: r.width, height: 20)

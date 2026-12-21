@@ -4,6 +4,19 @@
 
 <p align="center"><strong>Group windows from different apps into one tabbed window on macOS.</strong></p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/macOS-14%2B-7D3C98" alt="macOS 14 or later" />
+  <img src="https://img.shields.io/badge/Apple%20silicon-only-7D3C98" alt="Apple silicon only" />
+  <img src="https://img.shields.io/badge/Swift-AppKit-7D3C98" alt="Written in Swift with AppKit" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Michael-Pham1/Huddle/releases/latest"><strong>Download for Mac</strong></a>
+  &nbsp;·&nbsp; <a href="#install">Install</a>
+  &nbsp;·&nbsp; <a href="#usage">Usage</a>
+  &nbsp;·&nbsp; <a href="#troubleshooting">Troubleshooting</a>
+</p>
+
 Huddle is a small menu bar app. Put windows from Mail, Calendar and Notes in a "Work" group and switch between
 them in one shared frame. Huddle puts away inactive windows to declutter Mission Control without adding Spaces.
 
@@ -25,7 +38,7 @@ them in one shared frame. Huddle puts away inactive windows to declutter Mission
   <em>Mission Control stays tidy</em>
 </p>
 
-## What it does
+## Features
 
 - Every window gets its own tab, even two windows from the same app. New windows join their app's group by themselves.
 - Tabs sit in a bar above the window or in a sidebar on the left or right.
@@ -33,17 +46,29 @@ them in one shared frame. Huddle puts away inactive windows to declutter Mission
 - Unread badges from the Dock show on the tabs.
 - Keep several groups and jump between them.
 - Liquid Glass (macOS 26) or a solid color.
-- Light on battery: Huddle sits idle until something changes.
+- Light on battery: Huddle does very little until something changes.
 
 ## Install
 
-1. Download `Huddle-<version>.dmg` from [Releases](https://github.com/Michael-Pham1/Huddle/releases), open it, and drag
-   Huddle into Applications.
-2. Open Huddle. Because it isn't notarized by Apple, macOS will say it can't check it. Go to System Settings →
-   Privacy & Security and click **Open Anyway**.
-3. Allow **Accessibility** when asked. Huddle needs it to move, show and hide other apps' windows.
+You need macOS 14 or later on a Mac with Apple silicon.
 
-Needs macOS 14 or later on a Mac with Apple silicon. To start Huddle when you log in, pick *Open at Login* in its menu.
+1. Download the `.dmg` from the [latest release](https://github.com/Michael-Pham1/Huddle/releases/latest), open it, and
+   drag **Huddle** into **Applications**.
+2. Open Huddle. macOS will say it can't check the app, because it isn't notarized by Apple. Close the message, go to
+   **System Settings → Privacy & Security**, and click **Open Anyway** next to Huddle. You only do this once per version.
+3. Turn on Huddle under **Accessibility** when macOS asks. It needs this to move, show and hide other apps' windows.
+
+Huddle's icon is now in the menu bar. Pick *New Group…* there to make your first group, and *Open at Login* to start
+Huddle with your Mac.
+
+**Update:** quit Huddle from its menu, then install the new version over the old one. Your groups are kept.
+
+**Uninstall:** quit Huddle and move it from Applications to the Trash. To remove its saved groups and permission too, run:
+
+```sh
+defaults delete com.local.huddle
+tccutil reset Accessibility com.local.huddle
+```
 
 ## Usage
 
@@ -66,10 +91,15 @@ Needs macOS 14 or later on a Mac with Apple silicon. To start Huddle when you lo
 Huddle runs entirely on your Mac and never connects to the internet. It only uses Accessibility to find, move,
 show and hide windows and to read their titles for the tabs.
 
-## Good to know
+## Troubleshooting
 
-- Two windows from the same app in one group stack on top of each other, so both can still appear in Mission Control.
-- A split shows as two windows in Mission Control.
+- **Huddle is on under Accessibility, but nothing happens.** The permission can go stale after an update. Quit Huddle, run
+  `tccutil reset Accessibility com.local.huddle`, then open it and allow it again.
+- **A window won't split.** Some apps have a minimum width, and the two windows have to fit side by side.
+- **A group still shows several windows in Mission Control.** Two windows from one app stack on top of each other, and a
+  split is two windows, so those can still appear separately.
+
+Found a bug? [Open an issue](https://github.com/Michael-Pham1/Huddle/issues) with your macOS version and the apps involved.
 
 ## Build from source
 
@@ -78,9 +108,8 @@ Needs the Xcode command line tools.
 ```sh
 ./build.sh       # builds Huddle.app next to the source
 ./test.sh        # runs the layout and window-tab tests
-./release.sh     # builds dist/Huddle-<version>.dmg (add --publish to upload it as a GitHub release)
+./release.sh     # tests, builds and packs dist/Huddle-<version>.dmg
 ```
 
-The app is ad-hoc signed with a fixed identity, so the Accessibility permission survives rebuilds. If it stops
-working, run `tccutil reset Accessibility com.local.huddle` and grant it again. The icon and the images above are
-drawn in code: `./assets/make.sh` and `./assets/make.sh visuals`.
+`./release.sh --publish` also uploads the DMG as a GitHub release. The version comes from `Info.plist`. The icon, the
+images above and the installer window are drawn in code by `./assets/make.sh`, with `visuals` or `dmg` for the last two.
