@@ -104,6 +104,14 @@ enum AX {
         return (arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }, error)
     }
     static let pickerMessagingTimeout: Float = 0.1
+    /// How long any other request waits for an app. The system's own limit is several seconds, all of it on the main
+    /// thread, so one hung app froze every bar. Busy apps take up to ~175 ms (Catalyst, just after an unhide).
+    static let messagingTimeout: Float = 1
+    /// Watching an app or a window is asked for once, often while the app is still launching, and isn't retried.
+    static let registrationTimeout: Float = 6
+
+    /// Sets the limit for this process; elements with one of their own keep it.
+    static func limitWaiting() { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), messagingTimeout) }
 
     /// Picker requests are interactive and can reach apps that are busy or unresponsive.
     static func pickerApplication(_ pid: pid_t) -> AXUIElement {

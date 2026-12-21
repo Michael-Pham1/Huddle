@@ -67,6 +67,7 @@ final class Huddle: NSObject, NSMenuDelegate {
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         trusted = AXIsProcessTrustedWithOptions(opts)
+        AX.limitWaiting()
 
         load()
         loadFreedWindows()

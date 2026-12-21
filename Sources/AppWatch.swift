@@ -36,6 +36,7 @@ final class AppWatch {
         self.launchDate = launchDate
         application = AXUIElementCreateApplication(pid)
         observer = result
+        AXUIElementSetMessagingTimeout(application, AX.registrationTimeout)
         observesShown = AXObserverAddNotification(result, application, kAXApplicationShownNotification as CFString,
                                                    Unmanaged.passUnretained(self).toOpaque()) == .success
         add([kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification],
@@ -49,7 +50,9 @@ final class AppWatch {
 
     private func add(_ notes: [String], to element: AXUIElement) {
         let context = Unmanaged.passUnretained(self).toOpaque()
+        AXUIElementSetMessagingTimeout(element, AX.registrationTimeout)
         for note in notes { AXObserverAddNotification(observer, element, note as CFString, context) }
+        AXUIElementSetMessagingTimeout(element, 0)       // back to the process's limit
     }
 
     private func remove(_ notes: [String], from element: AXUIElement) {
