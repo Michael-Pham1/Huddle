@@ -367,7 +367,9 @@ final class Huddle: NSObject, NSMenuDelegate {
     }
 
     /// A shown tab's window gave no frame: hide the bar if it already failed, else check whether it closed.
+    /// A hung app's window is still there, so its bar stays, to switch to another tab with.
     private func frameLost(_ tab: Tab, in g: TabGroup) {
+        if AX.isHung(tab.pid) { return }
         if tab.missingFrame { hideBar(g) } else { checkFailedFrame(tab) }
     }
 
