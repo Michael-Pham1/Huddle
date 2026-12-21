@@ -810,7 +810,6 @@ final class TabBar: NSPanel {
             self.position(for: f, g)
         }
         x.onPinButtons = { [weak self] on in self?.tabViews.forEach { $0.buttonsPinned = on } }
-        // Titles are only read every 10 s while the strip shows none; get them fresh as it expands.
         return x
     }
 

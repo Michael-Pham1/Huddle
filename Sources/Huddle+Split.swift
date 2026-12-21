@@ -171,7 +171,6 @@ extension Huddle {
         save()
     }
 
-    /// Asks for a group name. An empty name goes back to listing the apps.
     /// Saves a group's name (blank = no name: the bar lists the apps).
     func setTitle(_ g: TabGroup, _ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -191,6 +190,7 @@ extension Huddle {
                                      kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     }
 
+    /// Asks for a group name. An empty name goes back to listing the apps.
     func rename(_ g: TabGroup) {
         // A bar showing the name edits it in place; otherwise (icons-only strip, or no name yet) a dialog.
         if g.bar.beginRename() { return }
@@ -205,18 +205,7 @@ extension Huddle {
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
         NSApp.activate()
-        if alert.runModal() == .alertFirstButtonReturn {
-            let t = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            g.title = t.isEmpty ? nil : t
-            g.bar.invalidate()
-            save()
-        }
-        // Hand focus back to the group's app.
-        if let app = Apps.running(g.activeTab?.bid) {
-            app.activate()
-            AXUIElementSetAttributeValue(AXUIElementCreateApplication(app.processIdentifier),
-                                         kAXFrontmostAttribute as CFString, kCFBooleanTrue)
-        }
-        refreshAll()
+        if alert.runModal() == .alertFirstButtonReturn { setTitle(g, field.stringValue) }
+        focusGroupApp(g)
     }
 }
