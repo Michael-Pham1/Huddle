@@ -163,6 +163,13 @@ enum Geometry {
         }
     }
 
+    /// Whether the tabs are covered, by a window of another group or one in no group. They only differ while a
+    /// sidebar is expanded on hover: another group taking its place hides all of it, but a loose window that was
+    /// already beside the `strip` it takes at rest must not hide it just because it grew over that window.
+    static func tabsCovered(panel: CGRect, strip: CGRect, byGrouped grouped: [CGRect], byLoose loose: [CGRect]) -> Bool {
+        isCovered(panel, by: grouped) || isCovered(strip, by: loose)
+    }
+
     /// The part of an expanded sidebar's panel that it takes at rest: `width` from its outer edge.
     static func restingStrip(_ panel: CGRect, _ placement: TabPlacement, width: CGFloat) -> CGRect {
         let w = min(width, panel.width)

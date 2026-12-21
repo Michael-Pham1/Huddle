@@ -142,6 +142,12 @@ do {
         check(strip == CGRect(x: left ? 0 : 1402, y: 33, width: 68, height: 924), "\(placement): the strip's outer edge stays put")
         check(Geometry.isCovered(open, by: [other]), "\(placement): the window covers most of the expanded sidebar")
         check(!Geometry.isCovered(strip, by: [other]), "\(placement): but not the strip")
+        check(!Geometry.tabsCovered(panel: open, strip: strip, byGrouped: [], byLoose: [other]),
+              "\(placement): a loose window beside the strip leaves the expanded sidebar open")
+        check(Geometry.tabsCovered(panel: open, strip: strip, byGrouped: [other], byLoose: []),
+              "\(placement): another group in its place hides the expanded sidebar")
+        check(!Geometry.tabsCovered(panel: strip, strip: strip, byGrouped: [other], byLoose: [other]),
+              "\(placement): at rest, neither beside the strip hides it")
         check(Geometry.isCovered(strip, by: [CGRect(x: 0, y: 34, width: 1470, height: 922)]), "\(placement): a window over both hides it")
     }
 }

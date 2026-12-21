@@ -244,16 +244,20 @@ final class Huddle: NSObject, NSMenuDelegate {
             // A window of one of the group's apps that no group has and that isn't freed (one just opening,
             // before it's a tab) doesn't count either: it closed a hover-expanded sidebar as it appeared.
             let pids = Set(g.bids.compactMap { Apps.running($0)?.processIdentifier })
-            let inFront = stack[..<depth].lazy.filter { w in
-                guard let owner = self.tab(for: w.id)?.group else { return self.freed[w.id] != nil || !pids.contains(w.pid) }
-                return owner !== g
-            }.map(\.frame)
+            var grouped: [CGRect] = [], loose: [CGRect] = []
+            for w in stack[..<depth] {
+                if let owner = tab(for: w.id)?.group {
+                    if owner !== g { grouped.append(w.frame) }
+                } else if freed[w.id] != nil || !pids.contains(w.pid) {
+                    loose.append(w.frame)
+                }
+            }
             // The panel's frame from the same read as the windows. During a Space switch every frame in that
             // read includes the slide offset, but `bar.frame` doesn't: against it, the outgoing Space's windows
             // still covered the incoming bar, which hid it for most of the slide.
             let barID = CGWindowID(g.bar.windowNumber)
             let barFrame = have.first { $0.id == barID }?.frame ?? Screens.flip(g.bar.frame)
-            let covered = Geometry.isCovered(g.bar.coverArea(in: barFrame), by: inFront)
+            let covered = Geometry.tabsCovered(panel: barFrame, strip: g.bar.restingArea(in: barFrame), byGrouped: grouped, byLoose: loose)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }
