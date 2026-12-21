@@ -90,12 +90,22 @@ enum Geometry {
         var f = r
         let minTop = visible.minY + room.top
         if f.minY < minTop { f.origin.y = minTop }
+        // Too low to shrink to what's left there: move it up.
+        if visible.maxY - f.minY < 200 { f.origin.y = max(minTop, visible.maxY - f.height) }
         if f.maxY > visible.maxY { f.size.height = max(200, visible.maxY - f.minY) }
         let minX = visible.minX + room.left, maxX = visible.maxX - room.right
         if f.width > maxX - minX { f.size.width = max(200, maxX - minX) }
         if f.minX < minX { f.origin.x = minX }
         if f.maxX > maxX { f.origin.x = max(minX, maxX - f.width) }
         return f
+    }
+
+    /// A frame saved earlier: where it was, clear of its tabs, or back on screen if hardly any of it is there now
+    /// (its display is gone).
+    static func restored(_ f: CGRect, room: Room, in visible: CGRect) -> CGRect {
+        let seen = f.intersection(visible)
+        return seen.width < 100 || seen.height < 100 ? fit(f, room: room, in: visible)
+                                                     : clear(f, previous: nil, room: room, in: visible)
     }
 
     /// Keeps a window clear of its tabs: its top edge below the tab bar, or its edge next to a sidebar
@@ -161,6 +171,13 @@ enum Geometry {
             let i = f.intersection(region)
             return !i.isNull && i.width * i.height > threshold
         }
+    }
+
+    /// Whether the tabs are covered, by a window of another group or one in no group. They only differ while a
+    /// sidebar is expanded on hover: another group taking its place hides all of it, but a loose window that was
+    /// already beside the `strip` it takes at rest must not hide it just because it grew over that window.
+    static func tabsCovered(panel: CGRect, strip: CGRect, byGrouped grouped: [CGRect], byLoose loose: [CGRect]) -> Bool {
+        isCovered(panel, by: grouped) || isCovered(strip, by: loose)
     }
 
     /// The part of an expanded sidebar's panel that it takes at rest: `width` from its outer edge.

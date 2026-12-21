@@ -34,6 +34,8 @@ final class Huddle: NSObject, NSMenuDelegate {
     var displayLink: CADisplayLink?
     var mouseMonitor: Any?
     private var lastSaved: [SavedGroup]?
+    /// The groups as they were before the latest run of closing tabs, and when its last one closed (see stop).
+    private var beforeClosing: (groups: [SavedGroup], last: Date)?
     var hotKeys: [EventHotKeyRef?] = []
     var groupHotKeys: [EventHotKeyRef?] = []
     /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
@@ -64,6 +66,7 @@ final class Huddle: NSObject, NSMenuDelegate {
 
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         trusted = AXIsProcessTrustedWithOptions(opts)
+        AX.limitWaiting()
 
         load()
         loadFreedWindows()
@@ -106,8 +109,21 @@ final class Huddle: NSObject, NSMenuDelegate {
         fastTimer = t
     }
 
-    func stop() {
-        save()
+    /// Call before tabs go because their window or app did. In a logout or restart the other apps can quit before
+    /// Huddle, taking their tabs along, and nothing says so ahead of time: `willPowerOffNotification` only comes
+    /// with Huddle's own quit event. So the groups from before the closing started are kept for `stop`.
+    func noteTabsClosing() {
+        let now = Date()
+        if let run = beforeClosing, now.timeIntervalSince(run.last) < Timing.sessionEndRun { beforeClosing?.last = now }
+        else { beforeClosing = (savedGroups(), now) }
+    }
+
+    func stop(sessionEnding: Bool) {
+        if sessionEnding, let run = beforeClosing, Date().timeIntervalSince(run.last) < Timing.sessionEndRun {
+            write(run.groups)
+        } else {
+            save()
+        }
         appWatches.removeAll()
         guard !screenLocked, !Self.sessionIsLocked else { return }
         var seen = Set<String>()
@@ -115,6 +131,10 @@ final class Huddle: NSObject, NSMenuDelegate {
             for bid in g.bids where seen.insert(bid).inserted {
                 if let app = Apps.running(bid), app.isHidden { app.unhide() }
             }
+        }
+        // Windows Huddle minimized: left in the Dock, the next launch would take them for ones you minimized.
+        for wid in parked {
+            if let w = tab(for: wid)?.tab.window { _ = AX.setMinimized(w, false) }
         }
     }
 
@@ -244,16 +264,20 @@ final class Huddle: NSObject, NSMenuDelegate {
             // A window of one of the group's apps that no group has and that isn't freed (one just opening,
             // before it's a tab) doesn't count either: it closed a hover-expanded sidebar as it appeared.
             let pids = Set(g.bids.compactMap { Apps.running($0)?.processIdentifier })
-            let inFront = stack[..<depth].lazy.filter { w in
-                guard let owner = self.tab(for: w.id)?.group else { return self.freed[w.id] != nil || !pids.contains(w.pid) }
-                return owner !== g
-            }.map(\.frame)
+            var grouped: [CGRect] = [], loose: [CGRect] = []
+            for w in stack[..<depth] {
+                if let owner = tab(for: w.id)?.group {
+                    if owner !== g { grouped.append(w.frame) }
+                } else if freed[w.id] != nil || !pids.contains(w.pid) {
+                    loose.append(w.frame)
+                }
+            }
             // The panel's frame from the same read as the windows. During a Space switch every frame in that
             // read includes the slide offset, but `bar.frame` doesn't: against it, the outgoing Space's windows
             // still covered the incoming bar, which hid it for most of the slide.
             let barID = CGWindowID(g.bar.windowNumber)
             let barFrame = have.first { $0.id == barID }?.frame ?? Screens.flip(g.bar.frame)
-            let covered = Geometry.isCovered(g.bar.coverArea(in: barFrame), by: inFront)
+            let covered = Geometry.tabsCovered(panel: barFrame, strip: g.bar.restingArea(in: barFrame), byGrouped: grouped, byLoose: loose)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }
@@ -351,7 +375,9 @@ final class Huddle: NSObject, NSMenuDelegate {
     }
 
     /// A shown tab's window gave no frame: hide the bar if it already failed, else check whether it closed.
+    /// A hung app's window is still there, so its bar stays, to switch to another tab with.
     private func frameLost(_ tab: Tab, in g: TabGroup) {
+        if AX.isHung(tab.pid) { return }
         if tab.missingFrame { hideBar(g) } else { checkFailedFrame(tab) }
     }
 
@@ -381,11 +407,11 @@ final class Huddle: NSObject, NSMenuDelegate {
             if !arriving { hideBar(g) }
             return
         }
-        guard let frame = AX.frame(w) else {
+        guard let (frame, fullScreen) = AX.frameAndFullScreen(w) else {
             if !arriving { frameLost(tab, in: g) }
             return
         }
-        guard !AX.bool(w, "AXFullScreen") else {
+        guard !fullScreen else {
             if !arriving { hideBar(g) }
             return
         }
@@ -418,13 +444,13 @@ final class Huddle: NSObject, NSMenuDelegate {
         var onScreen = [tab: f]
         if pair, let p = g.partner(of: tab), Apps.running(p.bid)?.isHidden == false,
            let pw = p.window, let pwid = p.wid {
-            guard let pf = AX.frame(pw) else {
+            guard let (pf, partnerFullScreen) = AX.frameAndFullScreen(pw) else {
                 if !arriving { frameLost(p, in: g) }
                 return
             }
             p.missingFrame = false
             // The other side went full screen (onto its own Space): no bar until it's back in its slot.
-            if AX.bool(pw, "AXFullScreen") { hideBar(g); return }
+            if partnerFullScreen { hideBar(g); return }
             area = f.union(pf)
             // Drag tracking compares frames in array order. Focus changes keep the sides in place.
             wids = g.split?.left == tab ? [wid, pwid] : [pwid, wid]
@@ -578,7 +604,11 @@ final class Huddle: NSObject, NSMenuDelegate {
     /// Saves the groups (see SavedGroup: `main`'s build still reads them).
     func save() {
         guard !screenLocked else { return }
-        let saved = groups.map { g in
+        write(savedGroups())
+    }
+
+    private func savedGroups() -> [SavedGroup] {
+        groups.map { g in
             let tabs = g.tabs.filter { !$0.provisional }      // a window that never opens leaves nothing behind
             let bids = TabGroup.bids(of: tabs)
             let legacySplit = g.split.flatMap { $0.left.bid == $0.right.bid ? nil : [$0.left.bid, $0.right.bid] }
@@ -589,6 +619,9 @@ final class Huddle: NSObject, NSMenuDelegate {
                               activeTab: g.activeTab.flatMap { $0.provisional ? nil : $0.id },
                               splitTabs: g.split.map { [$0.left.id, $0.right.id] })
         }
+    }
+
+    private func write(_ saved: [SavedGroup]) {
         guard saved != lastSaved, let data = try? JSONEncoder().encode(saved), !Self.sessionIsLocked else { return }
         UserDefaults.standard.set(data, forKey: "groups")
         lastSaved = saved
@@ -611,7 +644,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             if let w = s.sidebarWidth { g.sidebarWidth = Geometry.snapWidth(CGFloat(w)) }
             // Saved under a shorter tab bar (or none, or a narrower sidebar), the frame may reach into
             // the tabs' space.
-            g.frame = s.frame.map { Screens.clampBelowBar($0, previous: nil, room: g.room) }
+            g.frame = s.frame.map { Screens.restored($0, g.room) }
             if let ids = r.split, let left = g.tab(ids[0]), let right = g.tab(ids[1]) {
                 g.split = Split(left: left, right: right, ratio: CGFloat(min(max(s.ratio ?? 0.5, 0.1), 0.9)))
                 g.validateSplit()
@@ -625,7 +658,22 @@ final class Huddle: NSObject, NSMenuDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) { Huddle.shared.start() }
-    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop() }
+    private var sessionEnding = false
+
+    /// The quit event is only there to read here; by applicationWillTerminate it's gone.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        sessionEnding = Self.quitIsForSessionEnd
+        return .terminateNow
+    }
+    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop(sessionEnding: sessionEnding) }
+
+    /// Whether macOS is quitting Huddle for a logout, restart or shutdown: its quit event says why.
+    private static var quitIsForSessionEnd: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent, key = AEKeyword(kAEQuitReason)
+        guard let reason = event?.attributeDescriptor(forKeyword: key) ?? event?.paramDescriptor(forKeyword: key) else { return false }
+        let ending = [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
+        return ending.contains { OSType($0) == reason.enumCodeValue }
+    }
 }
 
 @main

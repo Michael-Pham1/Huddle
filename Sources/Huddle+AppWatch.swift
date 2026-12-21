@@ -362,6 +362,7 @@ extension Huddle {
     }
 
     func removeClosedTabs(_ closed: Set<Tab>, activate: Bool) {
+        noteTabsClosing()
         detachTabs(closed, activate: activate)
         for bid in Set(closed.map(\.bid)) where !groups.contains(where: { $0.presentation?.previous?.bid == bid }) {
             if let app = Apps.running(bid) { putAway(bid, app: app) }
@@ -373,7 +374,10 @@ extension Huddle {
     }
 
     /// Detaches a batch by identity. Callers finish their changes before publishing the new groups.
-    func detachTabs(_ removedTabs: Set<Tab>, activate: Bool, nativeMerge: Bool = false, replacements: [Tab: Tab] = [:]) {
+    /// `keepsFocus`: a removed tab that was in front hands the focus to its group's next tab. Not when it's moving to
+    /// another group, which shows it itself: the next tab's app would come up later and take the focus from it.
+    func detachTabs(_ removedTabs: Set<Tab>, activate: Bool, keepsFocus: Bool = true, nativeMerge: Bool = false,
+                    replacements: [Tab: Tab] = [:]) {
         guard !removedTabs.isEmpty else { return }
         for g in groups {
             let removed = g.tabs.filter(removedTabs.contains)
@@ -393,7 +397,7 @@ extension Huddle {
             if !nativeMerge, lostShown, let next, let i = g.tabs.firstIndex(of: next) {
                 let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                 let justLost = frontLost.flatMap { Date().timeIntervalSince($0.at) < Timing.frontLostRecently ? $0.bid : nil }
-                switchTo(g, i, activate: activate || removed.contains { $0.bid == front || $0.bid == justLost })
+                switchTo(g, i, activate: activate || keepsFocus && removed.contains { $0.bid == front || $0.bid == justLost })
             }
             if let presentation = g.presentation, removedTabs.contains(presentation.tab) {
                 g.endPresentation()

@@ -742,8 +742,9 @@ final class TabBar: NSPanel {
         guard let g = group, let id = t.tabID, let tab = g.tab(id) else { return }
         if dragOff {
             Huddle.shared.remove(tab, from: g)
-        } else if dragTo != dragFrom {
-            Huddle.shared.moveTab(g, from: dragFrom, to: dragTo)
+        } else if dragTo != dragFrom, let from = g.tabs.firstIndex(of: tab) {
+            // By the tab, not `dragFrom`: another one may have closed during the drag.
+            Huddle.shared.moveTab(g, from: from, to: min(dragTo, g.tabs.count - 1))
         } else {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.15
@@ -810,7 +811,6 @@ final class TabBar: NSPanel {
             self.position(for: f, g)
         }
         x.onPinButtons = { [weak self] on in self?.tabViews.forEach { $0.buttonsPinned = on } }
-        // Titles are only read every 10 s while the strip shows none; get them fresh as it expands.
         return x
     }
 
@@ -870,10 +870,9 @@ final class TabBar: NSPanel {
 
     private func syncMouse() { ignoresMouseEvents = !revealed || dragHidden || occluded }
 
-    /// Where another window has to be to cover the tabs, given the panel's frame: the panel, but only the strip
-    /// while it's expanded on hover. A window beside the strip covers most of the expanded sidebar, so judging
-    /// that hid it as it opened, which collapsed it, which showed it again: it flickered and closed.
-    func coverArea(in panel: CGRect) -> CGRect {
+    /// The part of the panel (given its frame) that the tabs take at rest: all of it, but only the strip while
+    /// it's expanded on hover (see Geometry.tabsCovered).
+    func restingArea(in panel: CGRect) -> CGRect {
         guard expanding else { return panel }
         return Geometry.restingStrip(panel, placement, width: sideWidth + (overlayMode ? 0 : windowCorner))
     }

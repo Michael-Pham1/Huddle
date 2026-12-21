@@ -86,7 +86,35 @@ enum AX {
     static let primaryWindowAttributes = [kAXMainWindowAttribute, kAXFocusedWindowAttribute]
     static func copy(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
         var v: CFTypeRef?
-        return AXUIElementCopyAttributeValue(el, name as CFString, &v) == .success ? v : nil
+        return read(el) { AXUIElementCopyAttributeValue(el, name as CFString, &v) } == .success ? v : nil
+    }
+
+    /// Apps that let a request run into `messagingTimeout`, and until when they aren't asked again. Without this,
+    /// each of the several reads per refresh waited out its own limit, so a hung app still froze Huddle.
+    private static var hung: [pid_t: TimeInterval] = [:]
+    private static let hungPause: TimeInterval = 3
+
+    static func isHung(_ pid: pid_t?) -> Bool {
+        guard !hung.isEmpty, let pid, let until = hung[pid] else { return false }
+        if ProcessInfo.processInfo.systemUptime < until { return true }
+        hung[pid] = nil
+        return false
+    }
+    /// Every read goes through here. A hung app's fail at once, like ones that time out.
+    private static func read(_ el: AXUIElement, _ request: () -> AXError) -> AXError {
+        if !hung.isEmpty, isHung(pid(of: el)) { return .cannotComplete }
+        let start = ProcessInfo.processInfo.systemUptime
+        let error = request()
+        let now = ProcessInfo.processInfo.systemUptime
+        if error == .cannotComplete, now - start > TimeInterval(messagingTimeout) * 0.9, let pid = pid(of: el) {
+            hung[pid] = now + hungPause
+        }
+        return error
+    }
+    /// Known to the element itself; doesn't ask the app.
+    private static func pid(of el: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(el, &pid) == .success ? pid : nil
     }
     static func element(_ el: AXUIElement, _ name: String) -> AXUIElement? {
         guard let v = copy(el, name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
@@ -99,11 +127,19 @@ enum AX {
     }
     static func elementList(_ el: AXUIElement, _ name: String) -> ([AXUIElement], AXError) {
         var value: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(el, name as CFString, &value)
+        let error = read(el) { AXUIElementCopyAttributeValue(el, name as CFString, &value) }
         guard error == .success, let arr = value as? [AnyObject] else { return ([], error) }
         return (arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }, error)
     }
     static let pickerMessagingTimeout: Float = 0.1
+    /// How long any other request waits for an app. The system's own limit is several seconds, all of it on the main
+    /// thread, so one hung app froze every bar. Busy apps take up to ~175 ms (Catalyst, just after an unhide).
+    static let messagingTimeout: Float = 1
+    /// Watching an app or a window is asked for once, often while the app is still launching, and isn't retried.
+    static let registrationTimeout: Float = 6
+
+    /// Sets the limit for this process; elements with one of their own keep it.
+    static func limitWaiting() { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), messagingTimeout) }
 
     /// Picker requests are interactive and can reach apps that are busy or unresponsive.
     static func pickerApplication(_ pid: pid_t) -> AXUIElement {
@@ -125,14 +161,19 @@ enum AX {
     /// A retained AppKit window can keep its server ID after close, but its AX element is invalid.
     static func isInvalidWindow(_ w: AXUIElement) -> Bool {
         var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &value) == .invalidUIElement
+        return read(w) { AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &value) } == .invalidUIElement
     }
-    static func frame(_ w: AXUIElement) -> CGRect? {
-        guard let p = copy(w, kAXPositionAttribute), let s = copy(w, kAXSizeAttribute),
-              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    static func frame(_ w: AXUIElement) -> CGRect? { frameAndFullScreen(w)?.frame }
+    /// In one request, as each is a round trip to the app. An attribute the app doesn't have comes back as an error value.
+    static func frameAndFullScreen(_ w: AXUIElement) -> (frame: CGRect, fullScreen: Bool)? {
+        var result: CFArray?
+        let names = [kAXPositionAttribute, kAXSizeAttribute, "AXFullScreen"] as CFArray
+        guard read(w, { AXUIElementCopyMultipleAttributeValues(w, names, AXCopyMultipleAttributeOptions(), &result) }) == .success,
+              let values = result as? [AnyObject], values.count == 3,
+              CFGetTypeID(values[0]) == AXValueGetTypeID(), CFGetTypeID(values[1]) == AXValueGetTypeID() else { return nil }
         var pt = CGPoint.zero, sz = CGSize.zero
-        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
-        return CGRect(origin: pt, size: sz)
+        guard AXValueGetValue(values[0] as! AXValue, .cgPoint, &pt), AXValueGetValue(values[1] as! AXValue, .cgSize, &sz) else { return nil }
+        return (CGRect(origin: pt, size: sz), values[2] as? Bool ?? false)
     }
     static func setFrame(_ w: AXUIElement, _ r: CGRect) {
         guard isSelectedWindow(w) else { return }
@@ -147,9 +188,7 @@ enum AX {
     static func isSelectedWindow(_ w: AXUIElement, pid knownPID: pid_t? = nil) -> Bool {
         guard let id = windowID(w) else { return false }
         if Screens.windowPresence([id])?[id] == true { return true }
-        var pid: pid_t = 0
-        if let knownPID { pid = knownPID }
-        else if AXUIElementGetPid(w, &pid) != .success { return false }
+        guard let pid = knownPID ?? pid(of: w) else { return false }
         let app = AXUIElementCreateApplication(pid)
         if primaryWindowAttributes.contains(where: { element(app, $0).flatMap(windowID) == id }) { return true }
         return elements(app, kAXWindowsAttribute).contains { windowID($0) == id }
@@ -198,6 +237,10 @@ enum Screens {
     /// Moves (and if needed shrinks) a window frame so its tabs fit next to it on its screen.
     static func roomForBar(_ r: CGRect, _ room: Room) -> CGRect {
         visibleAX(for: r).map { Geometry.fit(r, room: room, in: $0) } ?? r
+    }
+    /// Where a frame saved earlier goes on the screens there are now (see Geometry.restored).
+    static func restored(_ r: CGRect, _ room: Room) -> CGRect {
+        visibleAX(for: r).map { Geometry.restored(r, room: room, in: $0) } ?? r
     }
     /// Keeps a window clear of its tabs on its screen (see Geometry.clear).
     static func clampBelowBar(_ f: CGRect, previous: CGRect?, room: Room) -> CGRect {
@@ -287,14 +330,20 @@ enum Apps {
                 if let b = a.bundleIdentifier, m[b] == nil { m[b] = a }
             }
             byBid = m
+            names.removeAll()
             stale = false
         }
         return byBid[bid]
     }
     static func url(_ bid: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }
     private static var fileNames: [String: String] = [:]
+    /// Running apps' names. Asking an app for its name goes to LaunchServices every time, and every tab's state
+    /// needs it, so they're kept as long as `byBid`.
+    private static var names: [String: String] = [:]
     static func name(_ bid: String) -> String {
-        if let n = running(bid)?.localizedName { return n }
+        let app = running(bid)       // first: it drops `names` if they're out of date
+        if let n = names[bid] { return n }
+        if let n = app?.localizedName { names[bid] = n; return n }
         if let n = fileNames[bid] { return n }
         guard let u = url(bid) else { return bid }
         let n = FileManager.default.displayName(atPath: u.path).replacingOccurrences(of: ".app", with: "")

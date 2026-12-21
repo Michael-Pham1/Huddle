@@ -28,7 +28,8 @@ extension Huddle {
         let removed = g.tabs.filter { !kept.contains($0) }
         let released = removed.map { ($0, recordRelease($0)) }
         let transfers = additions.map { choice, app in (choice, app, tab(for: choice.wid)?.tab) }
-        detachTabs(Set(removed + transfers.compactMap { $0.2 }), activate: false)
+        detachTabs(Set(removed), activate: false)
+        detachTabs(Set(transfers.compactMap { $0.2 }), activate: false, keepsFocus: false)
         if group == nil { groups.append(g) }
         for (choice, app, existing) in transfers { attach(choice, app: app, existing: existing, to: g) }
         g.title = title ?? (g.tabs.isEmpty ? g.title : nil)
@@ -51,7 +52,7 @@ extension Huddle {
         guard groups.contains(where: { $0 === g }), let app = choice.currentApp else { return }
         let existing = tab(for: choice.wid)
         guard existing?.group !== g else { return }
-        if let existing { detachTabs([existing.tab], activate: false) }
+        if let existing { detachTabs([existing.tab], activate: false, keepsFocus: false) }
         attach(choice, app: app, existing: existing?.tab, to: g)
         g.syncedFrame = nil
         switchTo(g, g.tabs.count - 1, activate: true)
@@ -149,50 +150,38 @@ extension Huddle {
     /// takes back the bar's height.
     func setPlacement(_ g: TabGroup, _ p: TabPlacement) {
         guard p != g.placement else { return }
-        if let f = g.frame {
-            // The footprint as it is now: the bar's strip above the window, or the sidebar beside it.
-            let o = g.footprint(of: f)
-            g.placement = p
-            var n = g.frame(inFootprint: o)
-            n = Screens.roomForBar(n, g.room)
-            g.frame = n
-            // Move the shown windows now. syncPutAwayFrames moves hidden and stacked windows.
-            if g.isSplitShowing {
-                layoutPair(g, g.splitWindows)
-            } else if let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
-                      let w = tab.window {
-                AX.setFrame(w, n)
-                g.frame = AX.frame(w) ?? n
-            }
-        } else {
-            g.placement = p
-        }
-        g.syncedFrame = nil
+        keepingFootprint(g) { g.placement = p }
         g.bar.invalidate()
-        save()
-        refreshAll()
-        after(Timing.resyncHidden) { self.syncPutAwayFrames() }
+        layoutChanged(g)
     }
 
     /// The sidebar's width buttons: the sidebar's outer edge stays put and the window gives or takes the
     /// difference (a docked sidebar), like dragging its edge. A floating sidebar just changes width.
     func setSidebarWidth(_ g: TabGroup, _ w: CGFloat) {
         guard g.placement.isSide, w != g.sidebarWidth else { return }
-        if let f = g.frame {
-            let o = g.footprint(of: f)
-            g.sidebarWidth = w
-            let n = Screens.roomForBar(g.frame(inFootprint: o), g.room)
-            g.frame = n
-            if g.isSplitShowing {
-                layoutPair(g, g.splitWindows)
-            } else if let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
-                      let win = tab.window {
-                AX.setFrame(win, n)
-                g.frame = AX.frame(win) ?? n
-            }
-        } else {
-            g.sidebarWidth = w
-        }
+        keepingFootprint(g) { g.sidebarWidth = w }
+        layoutChanged(g)
+    }
+
+    /// Changes where the tabs go, then refits the shown windows so windows and tabs together stay where they are.
+    private func keepingFootprint(_ g: TabGroup, _ change: () -> Void) {
+        guard let f = g.frame else { change(); return }
+        let o = g.footprint(of: f)
+        change()
+        let n = Screens.roomForBar(g.frame(inFootprint: o), g.room)
+        g.frame = n
+        // Move the shown windows now. syncPutAwayFrames moves hidden and stacked windows.
+        if g.isSplitShowing { layoutPair(g, g.splitWindows) } else { fitActiveWindow(g, to: n) }
+    }
+
+    /// Moves the active tab's window, and takes the frame it ends up with as the group's.
+    private func fitActiveWindow(_ g: TabGroup, to f: CGRect) {
+        guard let tab = g.activeTab, Apps.running(tab.bid)?.isHidden == false, let w = tab.window else { return }
+        AX.setFrame(w, f)
+        g.frame = AX.frame(w) ?? f
+    }
+
+    private func layoutChanged(_ g: TabGroup) {
         g.syncedFrame = nil
         save()
         refreshAll()
@@ -201,7 +190,6 @@ extension Huddle {
 
     // MARK: Tab bar settings
 
-    /// `autoHideWas`: Auto-Hide's setting before this change, when it was just toggled.
     func applyBackground() { for g in groups { g.bar.applyBackground() } }
 
     /// Tab Background → Color…: switches to the solid color and opens the macOS Colors window (wheel,
@@ -228,6 +216,7 @@ extension Huddle {
         applyBackground()
     }
 
+    /// `autoHideWas`: Auto-Hide's setting before this change, when it was just toggled.
     func applyBarSettings(autoHideWas: Bool? = nil) {
         for g in groups {
             g.bar.invalidate()
@@ -237,12 +226,9 @@ extension Huddle {
             // A sidebar group: with Auto-Hide on, the window takes the sidebar's space; off, it gives it back.
             // (A split's pair covers that space either way; only how the group frame is counted changes.)
             if let was = autoHideWas, was != Prefs.autoHide, g.placement.isSide, let f = g.frame {
-                g.frame = Prefs.autoHide ? g.outer(of: f) : g.inner(of: f)
-                if !g.isSplitShowing, let tab = g.activeTab, let a = Apps.running(tab.bid), !a.isHidden,
-                   let w = tab.window, let n = g.frame {
-                    AX.setFrame(w, n)
-                    g.frame = AX.frame(w) ?? n
-                }
+                let n = Prefs.autoHide ? g.outer(of: f) : g.inner(of: f)
+                g.frame = n
+                if !g.isSplitShowing { fitActiveWindow(g, to: n) }
             }
             if g.isSplitShowing, let f = g.pairArea {
                 // The pair moves down (or up) together, keeping the divider.

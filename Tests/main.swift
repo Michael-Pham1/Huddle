@@ -100,6 +100,19 @@ do {
     same(Geometry.clear(ok, previous: nil, room: Room(top: barHeight), in: screen), ok, "clear leaves a window that's clear alone")
 }
 
+// MARK: Geometry.restored
+
+do {
+    let room = Room(left: 52), size = CGSize(width: 800, height: 600)
+    for (x, y, side) in [(1700, 100, "right"), (-1500, 100, "left"), (200, 1200, "below"), (200, -1100, "above"), (200, 900, "nearly below")] {
+        let f = Geometry.restored(CGRect(origin: CGPoint(x: x, y: y), size: size), room: room, in: screen)
+        check(screen.contains(f) && f.minX >= 52, "a frame from a display that's gone (\(side)) comes back on screen: \(f)")
+        check(f.size == size, "and keeps its size (\(side))")
+    }
+    let partly = CGRect(x: 900, y: 200, width: 800, height: 600)
+    same(Geometry.restored(partly, room: room, in: screen), partly, "a frame partly off the screen stays where it was")
+}
+
 // MARK: Geometry: sidebar width, split ratio, edge drags
 
 same(Geometry.snapWidth(20), sidebarIconsOnly, "snap: narrow → icons")
@@ -142,6 +155,12 @@ do {
         check(strip == CGRect(x: left ? 0 : 1402, y: 33, width: 68, height: 924), "\(placement): the strip's outer edge stays put")
         check(Geometry.isCovered(open, by: [other]), "\(placement): the window covers most of the expanded sidebar")
         check(!Geometry.isCovered(strip, by: [other]), "\(placement): but not the strip")
+        check(!Geometry.tabsCovered(panel: open, strip: strip, byGrouped: [], byLoose: [other]),
+              "\(placement): a loose window beside the strip leaves the expanded sidebar open")
+        check(Geometry.tabsCovered(panel: open, strip: strip, byGrouped: [other], byLoose: []),
+              "\(placement): another group in its place hides the expanded sidebar")
+        check(!Geometry.tabsCovered(panel: strip, strip: strip, byGrouped: [other], byLoose: [other]),
+              "\(placement): at rest, neither beside the strip hides it")
         check(Geometry.isCovered(strip, by: [CGRect(x: 0, y: 34, width: 1470, height: 922)]), "\(placement): a window over both hides it")
     }
 }
@@ -337,6 +356,9 @@ for sibling in [false, true] {
         }
     }
 }
+
+check([0, 1, 2].map { WindowTabs.step(from: $0, by: 1, count: 3) } == [1, 2, 0], "next tab, around the end")
+check([0, 1, 2].map { WindowTabs.step(from: $0, by: -1, count: 3) } == [2, 0, 1], "previous tab, around the start")
 
 for answered in [false, true] {
     for window in [false, true] {

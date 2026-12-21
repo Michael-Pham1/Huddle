@@ -251,33 +251,26 @@ extension Huddle {
     }
 
     func updateHotKeys() {
-        let wantGroups = trusted && nonemptyGroups.count >= 2
-        if wantGroups == groupHotKeys.isEmpty {
-            if wantGroups {
-                for (id, key) in [(UInt32(3), kVK_ANSI_J), (UInt32(4), kVK_ANSI_K)] {
-                    var ref: EventHotKeyRef?
-                    RegisterEventHotKey(UInt32(key), UInt32(cmdKey | shiftKey), EventHotKeyID(signature: OSType(0x4855444C), id: id),
-                                        GetApplicationEventTarget(), 0, &ref)
-                    groupHotKeys.append(ref)
-                }
-            } else {
-                groupHotKeys.forEach { if let r = $0 { UnregisterEventHotKey(r) } }
-                groupHotKeys.removeAll()
-            }
-        }
+        guard trusted else { setHotKeys(&groupHotKeys, on: false); setHotKeys(&hotKeys, on: false); return }
+        setHotKeys(&groupHotKeys, on: nonemptyGroups.count >= 2, modifiers: cmdKey | shiftKey, firstID: 3)
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        let want = trusted && front.map(groupedBids.contains) == true
-        guard want != !hotKeys.isEmpty else { return }
-        if want {
-            for (id, key) in [(UInt32(1), kVK_ANSI_J), (UInt32(2), kVK_ANSI_K)] {
-                var ref: EventHotKeyRef?
-                RegisterEventHotKey(UInt32(key), UInt32(cmdKey), EventHotKeyID(signature: OSType(0x4855444C), id: id),
-                                    GetApplicationEventTarget(), 0, &ref)
-                hotKeys.append(ref)
-            }
-        } else {
-            hotKeys.forEach { if let r = $0 { UnregisterEventHotKey(r) } }
-            hotKeys.removeAll()
+        setHotKeys(&hotKeys, on: front.map(groupedBids.contains) == true, modifiers: cmdKey, firstID: 1)
+    }
+
+    /// Registers or drops a previous (J) and next (K) pair, if that isn't how it is already. The IDs are the ones
+    /// `registerHotKeys` handles.
+    private func setHotKeys(_ keys: inout [EventHotKeyRef?], on: Bool, modifiers: Int = 0, firstID: UInt32 = 0) {
+        guard on == keys.isEmpty else { return }
+        guard on else {
+            keys.forEach { if let k = $0 { UnregisterEventHotKey(k) } }
+            keys.removeAll()
+            return
+        }
+        for (i, key) in [kVK_ANSI_J, kVK_ANSI_K].enumerated() {
+            var ref: EventHotKeyRef?
+            RegisterEventHotKey(UInt32(key), UInt32(modifiers), EventHotKeyID(signature: OSType(0x4855444C), id: firstID + UInt32(i)),
+                                GetApplicationEventTarget(), 0, &ref)
+            keys.append(ref)
         }
     }
 }

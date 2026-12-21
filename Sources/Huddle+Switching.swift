@@ -424,8 +424,7 @@ extension Huddle {
         guard trusted, !groups.isEmpty else { return }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let cur = front.flatMap({ focusedGroup(of: $0) }), let i = groups.firstIndex(where: { $0 === cur }) {
-            let n = groups.count
-            goTo(groups[((i + step) % n + n) % n])
+            goTo(groups[WindowTabs.step(from: i, by: step, count: groups.count)])
         } else {
             goTo(groups.first { $0.id == lastGroup } ?? groups[0])
         }
@@ -434,7 +433,8 @@ extension Huddle {
     func cycle(_ step: Int) {
         guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               let g = focusedGroup(of: front), g.tabs.count > 1 else { return }
-        let n = g.tabs.count
-        switchTo(g, ((g.activeIndex + step) % n + n) % n, activate: true)
+        // A tab that's still opening isn't the active one yet. Stepping from it lets the keys get past it.
+        let from = g.opening.flatMap(g.tabs.firstIndex) ?? g.activeIndex
+        switchTo(g, WindowTabs.step(from: from, by: step, count: g.tabs.count), activate: true)
     }
 }

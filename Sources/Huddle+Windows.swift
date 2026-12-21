@@ -61,7 +61,7 @@ extension Huddle {
         for t in [s.left, s.right] {
             // Full screen (green button) or minimized: leave it alone until it's back.
             guard let a = Apps.running(t.bid), !a.isHidden, let w = t.window,
-                  let f = AX.frame(w), !AX.bool(w, "AXFullScreen") else { return }
+                  let (f, fullScreen) = AX.frameAndFullScreen(w), !fullScreen else { return }
             wins[t] = w
             frames[t] = f
         }

@@ -83,6 +83,9 @@ enum WindowTabs {
         answered && !hasWindow && !hasWaitingTab && !hasServerWindow()
     }
 
+    /// The previous or next of `count` items, around the ends.
+    static func step(from i: Int, by step: Int, count n: Int) -> Int { ((i + step) % n + n) % n }
+
     /// Candidates are already restricted to groups with this app's tabs.
     static func destination(in groups: [UUID], lastFocused: UUID?, front: UUID?) -> UUID? {
         if let lastFocused, groups.contains(lastFocused) { return lastFocused }
