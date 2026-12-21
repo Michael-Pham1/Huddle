@@ -34,6 +34,8 @@ final class Huddle: NSObject, NSMenuDelegate {
     var displayLink: CADisplayLink?
     var mouseMonitor: Any?
     private var lastSaved: [SavedGroup]?
+    /// The groups as they were when a logout, restart or shutdown was last asked for (see stop).
+    private var beforeSessionEnd: [SavedGroup]?
     var hotKeys: [EventHotKeyRef?] = []
     var groupHotKeys: [EventHotKeyRef?] = []
     /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
@@ -57,6 +59,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         nc.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(appHidden(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appUnhidden(_:)), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
+        nc.addObserver(self, selector: #selector(sessionWillEnd), name: NSWorkspace.willPowerOffNotification, object: nil)
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(screenDidLock(_:)), name: .init("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(screenDidUnlock(_:)), name: .init("com.apple.screenIsUnlocked"), object: nil)
@@ -106,8 +109,12 @@ final class Huddle: NSObject, NSMenuDelegate {
         fastTimer = t
     }
 
-    func stop() {
-        save()
+    /// The other apps may quit before Huddle does, and each one takes its tabs along. That's right if the logout is
+    /// then cancelled, so it's left alone; only when the session really ends are the groups from before put back.
+    @objc private func sessionWillEnd() { beforeSessionEnd = savedGroups() }
+
+    func stop(sessionEnding: Bool) {
+        if sessionEnding, let beforeSessionEnd { write(beforeSessionEnd) } else { save() }
         appWatches.removeAll()
         guard !screenLocked, !Self.sessionIsLocked else { return }
         var seen = Set<String>()
@@ -582,7 +589,11 @@ final class Huddle: NSObject, NSMenuDelegate {
     /// Saves the groups (see SavedGroup: `main`'s build still reads them).
     func save() {
         guard !screenLocked else { return }
-        let saved = groups.map { g in
+        write(savedGroups())
+    }
+
+    private func savedGroups() -> [SavedGroup] {
+        groups.map { g in
             let tabs = g.tabs.filter { !$0.provisional }      // a window that never opens leaves nothing behind
             let bids = TabGroup.bids(of: tabs)
             let legacySplit = g.split.flatMap { $0.left.bid == $0.right.bid ? nil : [$0.left.bid, $0.right.bid] }
@@ -593,6 +604,9 @@ final class Huddle: NSObject, NSMenuDelegate {
                               activeTab: g.activeTab.flatMap { $0.provisional ? nil : $0.id },
                               splitTabs: g.split.map { [$0.left.id, $0.right.id] })
         }
+    }
+
+    private func write(_ saved: [SavedGroup]) {
         guard saved != lastSaved, let data = try? JSONEncoder().encode(saved), !Self.sessionIsLocked else { return }
         UserDefaults.standard.set(data, forKey: "groups")
         lastSaved = saved
@@ -629,7 +643,15 @@ final class Huddle: NSObject, NSMenuDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) { Huddle.shared.start() }
-    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop() }
+    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop(sessionEnding: Self.sessionIsEnding) }
+
+    /// Whether macOS is quitting Huddle for a logout, restart or shutdown: its quit event says why.
+    private static var sessionIsEnding: Bool {
+        guard let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else { return false }
+        let ending = [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
+        return ending.contains { OSType($0) == reason.enumCodeValue || OSType($0) == reason.typeCodeValue }
+    }
 }
 
 @main
