@@ -124,6 +124,10 @@ final class Huddle: NSObject, NSMenuDelegate {
                 if let app = Apps.running(bid), app.isHidden { app.unhide() }
             }
         }
+        // Windows Huddle minimized: left in the Dock, the next launch would take them for ones you minimized.
+        for wid in parked {
+            if let w = tab(for: wid)?.tab.window { _ = AX.setMinimized(w, false) }
+        }
     }
 
     func restoreGroups() {
