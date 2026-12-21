@@ -34,8 +34,8 @@ final class Huddle: NSObject, NSMenuDelegate {
     var displayLink: CADisplayLink?
     var mouseMonitor: Any?
     private var lastSaved: [SavedGroup]?
-    /// The groups as they were when a logout, restart or shutdown was last asked for (see stop).
-    private var beforeSessionEnd: [SavedGroup]?
+    /// The groups as they were before the latest run of closing tabs, and when its last one closed (see stop).
+    private var beforeClosing: (groups: [SavedGroup], last: Date)?
     var hotKeys: [EventHotKeyRef?] = []
     var groupHotKeys: [EventHotKeyRef?] = []
     /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
@@ -59,7 +59,6 @@ final class Huddle: NSObject, NSMenuDelegate {
         nc.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(appHidden(_:)), name: NSWorkspace.didHideApplicationNotification, object: nil)
         nc.addObserver(self, selector: #selector(appUnhidden(_:)), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
-        nc.addObserver(self, selector: #selector(sessionWillEnd), name: NSWorkspace.willPowerOffNotification, object: nil)
         let distributed = DistributedNotificationCenter.default()
         distributed.addObserver(self, selector: #selector(screenDidLock(_:)), name: .init("com.apple.screenIsLocked"), object: nil)
         distributed.addObserver(self, selector: #selector(screenDidUnlock(_:)), name: .init("com.apple.screenIsUnlocked"), object: nil)
@@ -110,12 +109,21 @@ final class Huddle: NSObject, NSMenuDelegate {
         fastTimer = t
     }
 
-    /// The other apps may quit before Huddle does, and each one takes its tabs along. That's right if the logout is
-    /// then cancelled, so it's left alone; only when the session really ends are the groups from before put back.
-    @objc private func sessionWillEnd() { beforeSessionEnd = savedGroups() }
+    /// Call before tabs go because their window or app did. In a logout or restart the other apps can quit before
+    /// Huddle, taking their tabs along, and nothing says so ahead of time: `willPowerOffNotification` only comes
+    /// with Huddle's own quit event. So the groups from before the closing started are kept for `stop`.
+    func noteTabsClosing() {
+        let now = Date()
+        if let run = beforeClosing, now.timeIntervalSince(run.last) < Timing.sessionEndRun { beforeClosing?.last = now }
+        else { beforeClosing = (savedGroups(), now) }
+    }
 
     func stop(sessionEnding: Bool) {
-        if sessionEnding, let beforeSessionEnd { write(beforeSessionEnd) } else { save() }
+        if sessionEnding, let run = beforeClosing, Date().timeIntervalSince(run.last) < Timing.sessionEndRun {
+            write(run.groups)
+        } else {
+            save()
+        }
         appWatches.removeAll()
         guard !screenLocked, !Self.sessionIsLocked else { return }
         var seen = Set<String>()

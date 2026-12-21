@@ -38,6 +38,10 @@ enum Timing {
     /// Unlocked time to let an app restore its windows and settle their titles.
     static let launchGrace: TimeInterval = 10
 
+    /// Tabs closing within this long of each other, and of Huddle being quit for a logout or restart, are taken for
+    /// apps macOS quit for it. macOS gives an app about this long to quit before it calls the logout off.
+    static let sessionEndRun: TimeInterval = 60
+
     // Windows
     /// Back from another app to a split: after raising the other side, the focused side is activated again.
     static let raisePartnerDelay: TimeInterval = 0.05

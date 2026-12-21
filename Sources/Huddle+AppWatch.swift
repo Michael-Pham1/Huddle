@@ -362,6 +362,7 @@ extension Huddle {
     }
 
     func removeClosedTabs(_ closed: Set<Tab>, activate: Bool) {
+        noteTabsClosing()
         detachTabs(closed, activate: activate)
         for bid in Set(closed.map(\.bid)) where !groups.contains(where: { $0.presentation?.previous?.bid == bid }) {
             if let app = Apps.running(bid) { putAway(bid, app: app) }
