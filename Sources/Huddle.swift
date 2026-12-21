@@ -648,14 +648,21 @@ final class Huddle: NSObject, NSMenuDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) { Huddle.shared.start() }
-    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop(sessionEnding: Self.sessionIsEnding) }
+    private var sessionEnding = false
+
+    /// The quit event is only there to read here; by applicationWillTerminate it's gone.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        sessionEnding = Self.quitIsForSessionEnd
+        return .terminateNow
+    }
+    func applicationWillTerminate(_ notification: Notification) { Huddle.shared.stop(sessionEnding: sessionEnding) }
 
     /// Whether macOS is quitting Huddle for a logout, restart or shutdown: its quit event says why.
-    private static var sessionIsEnding: Bool {
-        guard let reason = NSAppleEventManager.shared().currentAppleEvent?
-            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) else { return false }
+    private static var quitIsForSessionEnd: Bool {
+        let event = NSAppleEventManager.shared().currentAppleEvent, key = AEKeyword(kAEQuitReason)
+        guard let reason = event?.attributeDescriptor(forKeyword: key) ?? event?.paramDescriptor(forKeyword: key) else { return false }
         let ending = [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart, kAEShowShutdownDialog, kAEShutDown]
-        return ending.contains { OSType($0) == reason.enumCodeValue || OSType($0) == reason.typeCodeValue }
+        return ending.contains { OSType($0) == reason.enumCodeValue }
     }
 }
 
