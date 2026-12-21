@@ -252,7 +252,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             // still covered the incoming bar, which hid it for most of the slide.
             let barID = CGWindowID(g.bar.windowNumber)
             let barFrame = have.first { $0.id == barID }?.frame ?? Screens.flip(g.bar.frame)
-            let covered = Geometry.isCovered(barFrame, by: inFront)
+            let covered = Geometry.isCovered(g.bar.coverArea(in: barFrame), by: inFront)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }

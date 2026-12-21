@@ -870,6 +870,14 @@ final class TabBar: NSPanel {
 
     private func syncMouse() { ignoresMouseEvents = !revealed || dragHidden || occluded }
 
+    /// Where another window has to be to cover the tabs, given the panel's frame: the panel, but only the strip
+    /// while it's expanded on hover. A window beside the strip covers most of the expanded sidebar, so judging
+    /// that hid it as it opened, which collapsed it, which showed it again: it flickered and closed.
+    func coverArea(in panel: CGRect) -> CGRect {
+        guard expanding else { return panel }
+        return Geometry.restingStrip(panel, placement, width: sideWidth + (overlayMode ? 0 : windowCorner))
+    }
+
     /// Ordered in (invisibly) if it was out. Returns true when it was. Call `settleAlpha` once it's on the
     /// right Space.
     func orderInInvisibly() -> Bool {

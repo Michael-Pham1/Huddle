@@ -163,6 +163,12 @@ enum Geometry {
         }
     }
 
+    /// The part of an expanded sidebar's panel that it takes at rest: `width` from its outer edge.
+    static func restingStrip(_ panel: CGRect, _ placement: TabPlacement, width: CGFloat) -> CGRect {
+        let w = min(width, panel.width)
+        return CGRect(x: placement == .right ? panel.maxX - w : panel.minX, y: panel.minY, width: w, height: panel.height)
+    }
+
     /// Only the window's edge next to the sidebar moved between `s` and `l` (its other edges stayed put).
     static func isSidebarEdgeDrag(_ placement: TabPlacement, from s: CGRect, to l: CGRect) -> Bool {
         let left = placement == .left
