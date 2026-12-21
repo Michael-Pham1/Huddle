@@ -36,6 +36,7 @@ extension Huddle {
         let wasMoving = watch?.forget(tab) == true
         tab.window = window
         tab.wid = wid
+        tab.provisional = false
         let app = watch == nil ? Apps.running(tab.bid) : nil
         tab.pid = watch?.pid ?? app?.processIdentifier
         tab.launchDate = watch?.launchDate ?? app?.launchDate
@@ -183,12 +184,15 @@ extension Huddle {
         if collectRestoreWindow(window, wid: wid, watch: watch, app: app) { return }
         let focused = AX.element(watch.application, kAXFocusedWindowAttribute).map { CFEqual($0, window) } == true
         // A running app may have kept one waiting tab at the grace deadline.
-        let waiting = tabs(of: bid).first { $0.tab.wid == nil }
+        let unbound = tabs(of: bid).filter { $0.tab.wid == nil }
+        let waiting = unbound.first { $0.group.opening == $0.tab } ?? unbound.first
         let g = waiting?.group ?? destination
         let tab = waiting?.tab ?? insertWindowTab(bid, in: g)
+        // You switched to another tab while this one's window was opening: it joins without being shown.
+        let movedOn = tab.provisional && g.opening != tab && g.activeTab != tab && !app.isActive
         bindWindow(window, wid: wid, to: tab, watch: watch)
         if !completeOpen(in: g, tab: tab, app: app) {
-            if focused, !app.isHidden, Date() > suppressUntil {
+            if focused, !movedOn, !app.isHidden, Date() > suppressUntil {
                 followFocus(tab, in: g, app: app, activated: false, newWindow: true)
             } else {
                 putAway(bid, app: app)

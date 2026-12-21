@@ -59,6 +59,36 @@ extension Huddle {
         save()
     }
 
+    /// Asks a running app with no window for one, and adds it to the group. The tab shows as opening until then,
+    /// and goes again if no window comes (see startOpenDeadline).
+    func openWindow(of bid: String, in g: TabGroup) {
+        guard trusted, !screenLocked, groups.contains(where: { $0 === g }), let app = Apps.running(bid) else { return }
+        // Watch first, so a window that opens from here on is either found below or reported.
+        guard observeApp(app, bid: bid) != nil else { return }
+        // It may have opened one since the menu was built.
+        let (windows, _) = WindowChoice.windowElements(of: AX.pickerApplication(app.processIdentifier))
+        for window in windows.reversed() {      // the main window first
+            guard let wid = AX.windowID(window), AX.acceptsTab(window, hidden: app.isHidden) else { continue }
+            if let entry = tab(for: wid), entry.group === g, let i = g.tabs.firstIndex(of: entry.tab) {
+                switchTo(g, i, activate: true)
+                return
+            }
+            let choice = WindowChoice(app: app, bid: bid, window: window, wid: wid)
+            guard choice.currentApp != nil else { continue }
+            add(choice, to: g)
+            return
+        }
+        // The group may already have a tab waiting for this app's window.
+        if let i = g.tabs.firstIndex(where: { $0.bid == bid && $0.window == nil }) {
+            switchTo(g, i, activate: true)
+            return
+        }
+        let tab = Tab(bid: bid)
+        tab.provisional = true
+        g.tabs.append(tab)
+        switchTo(g, g.tabs.count - 1, activate: true)
+    }
+
     private func attach(_ choice: WindowChoice, app: NSRunningApplication, existing: Tab?, to g: TabGroup) {
         let tab = existing ?? Tab(bid: choice.bid)
         let watch = observeApp(app, bid: choice.bid)

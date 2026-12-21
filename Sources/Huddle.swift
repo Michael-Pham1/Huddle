@@ -143,6 +143,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     @objc private func screenDidUnlock(_ note: Notification) {
         screenLocked = false
         updateFastTimer()
+        for g in groups { for tab in g.tabs where tab.provisional || g.opening == tab { startOpenDeadline(tab) } }
         guard trusted else { return }
         if needsInitialRestore {
             restoreGroups()
@@ -252,7 +253,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             // still covered the incoming bar, which hid it for most of the slide.
             let barID = CGWindowID(g.bar.windowNumber)
             let barFrame = have.first { $0.id == barID }?.frame ?? Screens.flip(g.bar.frame)
-            let covered = Geometry.isCovered(barFrame, by: inFront)
+            let covered = Geometry.isCovered(g.bar.coverArea(in: barFrame), by: inFront)
             if g.bar.occluded && !covered { raised = true }
             g.bar.setOccluded(covered)
             if !covered { onScreen.append((g.bar, depth)) }
@@ -578,12 +579,14 @@ final class Huddle: NSObject, NSMenuDelegate {
     func save() {
         guard !screenLocked else { return }
         let saved = groups.map { g in
-            let bids = g.bids
+            let tabs = g.tabs.filter { !$0.provisional }      // a window that never opens leaves nothing behind
+            let bids = TabGroup.bids(of: tabs)
             let legacySplit = g.split.flatMap { $0.left.bid == $0.right.bid ? nil : [$0.left.bid, $0.right.bid] }
             return SavedGroup(title: g.title, id: g.id, members: bids, active: g.activeTab.flatMap { bids.firstIndex(of: $0.bid) } ?? 0,
                               frame: g.frame, split: legacySplit, ratio: g.split.map { Double($0.ratio) },
                               placement: g.placement == .top ? nil : g.placement.rawValue, sidebarWidth: Double(g.sidebarWidth),
-                              symbol: g.symbol, tabs: g.tabs.map(\.saved), activeTab: g.activeTab?.id,
+                              symbol: g.symbol, tabs: tabs.map(\.saved),
+                              activeTab: g.activeTab.flatMap { $0.provisional ? nil : $0.id },
                               splitTabs: g.split.map { [$0.left.id, $0.right.id] })
         }
         guard saved != lastSaved, let data = try? JSONEncoder().encode(saved), !Self.sessionIsLocked else { return }

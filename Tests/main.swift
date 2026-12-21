@@ -132,6 +132,18 @@ do {
     check(!Geometry.isCovered(tabs, by: [CGRect(x: 50, y: 0, width: 1000, height: 1000)]), "a sliver (≈26%) doesn't hide them")
     check(Geometry.isCovered(tabs, by: [CGRect(x: 30, y: 0, width: 1000, height: 1000)]), "over half does")
     check(!Geometry.isCovered(.zero, by: [tabs]), "an empty region is never covered")
+
+    // An ungrouped window beside the strip: whether the tabs are covered can't depend on the hover expansion.
+    for placement in [TabPlacement.left, .right] {
+        let left = placement == .left
+        let other = CGRect(x: left ? 52 : 0, y: 34, width: 1418, height: 922)
+        let open = CGRect(x: left ? 0 : 1470 - sidebarExpanded, y: 33, width: sidebarExpanded, height: 924)
+        let strip = Geometry.restingStrip(open, placement, width: 52 + windowCorner)
+        check(strip == CGRect(x: left ? 0 : 1402, y: 33, width: 68, height: 924), "\(placement): the strip's outer edge stays put")
+        check(Geometry.isCovered(open, by: [other]), "\(placement): the window covers most of the expanded sidebar")
+        check(!Geometry.isCovered(strip, by: [other]), "\(placement): but not the strip")
+        check(Geometry.isCovered(strip, by: [CGRect(x: 0, y: 34, width: 1470, height: 922)]), "\(placement): a window over both hides it")
+    }
 }
 
 // MARK: BarFrame
@@ -324,6 +336,24 @@ for sibling in [false, true] {
                   "put-away table: sibling \(sibling), other group \(otherGroup), freed \(freedWindow)")
         }
     }
+}
+
+for answered in [false, true] {
+    for window in [false, true] {
+        for waiting in [false, true] {
+            for server in [false, true] {
+                check(WindowTabs.canOpenWindow(answered: answered, hasWindow: window, hasWaitingTab: waiting,
+                                               hasServerWindow: server) == (answered && !window && !waiting && !server),
+                      "open a new window: answered \(answered), window \(window), waiting tab \(waiting), server \(server)")
+            }
+        }
+    }
+}
+do {
+    var asked = false
+    func server() -> Bool { asked = true; return false }
+    _ = WindowTabs.canOpenWindow(answered: true, hasWindow: true, hasWaitingTab: false, hasServerWindow: server())
+    check(!asked, "the window server isn't asked about an app that has a window")
 }
 
 do {

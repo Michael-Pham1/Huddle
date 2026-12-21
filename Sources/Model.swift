@@ -15,6 +15,11 @@ final class Tab: Hashable {
     var launchDate: Date?
     var minimized = false
     var missingFrame = false
+    /// Added for a window that its app has yet to open (see Huddle.openWindow). Until that window binds, the tab
+    /// isn't saved, and it leaves the group if the window never comes.
+    var provisional = false
+    /// Counts the requests to open this tab, so only the latest one's deadline applies.
+    var openAttempt = 0
     /// The window's title as last read (saved, to find the window again), and as a sidebar row shows it.
     var title: String? { didSet { if title != oldValue { shownTitle = Self.shown(title, bid) } } }
     private(set) var shownTitle: String?
@@ -136,10 +141,13 @@ final class TabGroup {
     /// The apps with a tab here, each once, in tab order.
     var bids: [String] {
         if let cachedBids { return cachedBids }
-        var seen = Set<String>()
-        let ordered = tabs.compactMap { seen.insert($0.bid).inserted ? $0.bid : nil }
+        let ordered = Self.bids(of: tabs)
         cachedBids = ordered
         return ordered
+    }
+    static func bids(of tabs: [Tab]) -> [String] {
+        var seen = Set<String>()
+        return tabs.compactMap { seen.insert($0.bid).inserted ? $0.bid : nil }
     }
     func tab(_ id: UUID) -> Tab? { tabs.first { $0.id == id } }
     /// The first tab for this app in the group.

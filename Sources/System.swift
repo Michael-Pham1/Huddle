@@ -16,6 +16,10 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CG
 /// CGWindowListCopyWindowInfo (marked unavailable in Swift, so bound by name). The array holds the IDs
 /// themselves, not CFNumbers.
 @_silgen_name("CGWindowListCreate") func _CGWindowListCreate(_ option: UInt32, _ relativeTo: UInt32) -> Unmanaged<CFArray>?
+@_silgen_name("CGSCopyManagedDisplaySpaces") func CGSCopyManagedDisplaySpaces(_ cid: Int32) -> CFArray?
+@_silgen_name("CGSCopyWindowsWithOptionsAndTags")
+func CGSCopyWindowsWithOptionsAndTags(_ cid: Int32, _ owner: UInt32, _ spaces: CFArray, _ options: UInt32,
+                                      _ setTags: UnsafeMutablePointer<UInt64>, _ clearTags: UnsafeMutablePointer<UInt64>) -> CFArray?
 @_silgen_name("CGSMoveWindowsToManagedSpace") func CGSMoveWindowsToManagedSpace(_ cid: Int32, _ wids: CFArray, _ space: UInt64)
 
 
@@ -56,6 +60,23 @@ enum Spaces {
             found.insert(s)
         }
         return found
+    }
+    /// The apps with a normal-sized window open on any Space, or nil if the window server didn't answer.
+    /// "Open" means ordered in: a closed window that its app keeps around still belongs to a Space (so `ofApp`
+    /// counts it), and hidden and minimized windows aren't ordered in (Accessibility reports those).
+    static func appsWithOpenWindows() -> Set<pid_t>? {
+        guard let displays = CGSCopyManagedDisplaySpaces(cid) as? [[String: Any]] else { return nil }
+        let spaces = displays.flatMap { $0["Spaces"] as? [[String: Any]] ?? [] }.compactMap { $0["id64"] as? NSNumber }
+        let orderedIn: UInt32 = 0x2
+        var set: UInt64 = 0, clear: UInt64 = 0
+        guard !spaces.isEmpty,
+              let ids = CGSCopyWindowsWithOptionsAndTags(cid, 0, spaces as CFArray, orderedIn, &set, &clear) as? [NSNumber],
+              let windows = Screens.windowDescriptions(ids.map(\.uint32Value)) else { return nil }
+        return Set(windows.compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0, let b = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b), r.width >= 300, r.height >= 200 else { return nil }
+            return (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+        })
     }
 }
 
@@ -211,7 +232,7 @@ enum Screens {
         }
         return presence
     }
-    private static func windowDescriptions(_ wids: [CGWindowID]) -> [[String: Any]]? {
+    static func windowDescriptions(_ wids: [CGWindowID]) -> [[String: Any]]? {
         // A CFArray of the IDs themselves (no callbacks), as the window server wants.
         let raw: [UnsafeRawPointer?] = wids.map { UnsafeRawPointer(bitPattern: UInt($0)) }
         guard let ids = raw.withUnsafeBufferPointer({ CFArrayCreate(nil, UnsafeMutablePointer(mutating: $0.baseAddress), $0.count, nil) }),
