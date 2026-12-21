@@ -135,12 +135,17 @@ enum AX {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &value) == .invalidUIElement
     }
-    static func frame(_ w: AXUIElement) -> CGRect? {
-        guard let p = copy(w, kAXPositionAttribute), let s = copy(w, kAXSizeAttribute),
-              CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    static func frame(_ w: AXUIElement) -> CGRect? { frameAndFullScreen(w)?.frame }
+    /// In one request, as each is a round trip to the app. An attribute the app doesn't have comes back as an error value.
+    static func frameAndFullScreen(_ w: AXUIElement) -> (frame: CGRect, fullScreen: Bool)? {
+        var result: CFArray?
+        let names = [kAXPositionAttribute, kAXSizeAttribute, "AXFullScreen"] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(w, names, AXCopyMultipleAttributeOptions(), &result) == .success,
+              let values = result as? [AnyObject], values.count == 3,
+              CFGetTypeID(values[0]) == AXValueGetTypeID(), CFGetTypeID(values[1]) == AXValueGetTypeID() else { return nil }
         var pt = CGPoint.zero, sz = CGSize.zero
-        guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
-        return CGRect(origin: pt, size: sz)
+        guard AXValueGetValue(values[0] as! AXValue, .cgPoint, &pt), AXValueGetValue(values[1] as! AXValue, .cgSize, &sz) else { return nil }
+        return (CGRect(origin: pt, size: sz), values[2] as? Bool ?? false)
     }
     static func setFrame(_ w: AXUIElement, _ r: CGRect) {
         guard isSelectedWindow(w) else { return }
@@ -299,14 +304,20 @@ enum Apps {
                 if let b = a.bundleIdentifier, m[b] == nil { m[b] = a }
             }
             byBid = m
+            names.removeAll()
             stale = false
         }
         return byBid[bid]
     }
     static func url(_ bid: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }
     private static var fileNames: [String: String] = [:]
+    /// Running apps' names. Asking an app for its name goes to LaunchServices every time, and every tab's state
+    /// needs it, so they're kept as long as `byBid`.
+    private static var names: [String: String] = [:]
     static func name(_ bid: String) -> String {
-        if let n = running(bid)?.localizedName { return n }
+        let app = running(bid)       // first: it drops `names` if they're out of date
+        if let n = names[bid] { return n }
+        if let n = app?.localizedName { names[bid] = n; return n }
         if let n = fileNames[bid] { return n }
         guard let u = url(bid) else { return bid }
         let n = FileManager.default.displayName(atPath: u.path).replacingOccurrences(of: ".app", with: "")

@@ -397,11 +397,11 @@ final class Huddle: NSObject, NSMenuDelegate {
             if !arriving { hideBar(g) }
             return
         }
-        guard let frame = AX.frame(w) else {
+        guard let (frame, fullScreen) = AX.frameAndFullScreen(w) else {
             if !arriving { frameLost(tab, in: g) }
             return
         }
-        guard !AX.bool(w, "AXFullScreen") else {
+        guard !fullScreen else {
             if !arriving { hideBar(g) }
             return
         }
@@ -434,13 +434,13 @@ final class Huddle: NSObject, NSMenuDelegate {
         var onScreen = [tab: f]
         if pair, let p = g.partner(of: tab), Apps.running(p.bid)?.isHidden == false,
            let pw = p.window, let pwid = p.wid {
-            guard let pf = AX.frame(pw) else {
+            guard let (pf, partnerFullScreen) = AX.frameAndFullScreen(pw) else {
                 if !arriving { frameLost(p, in: g) }
                 return
             }
             p.missingFrame = false
             // The other side went full screen (onto its own Space): no bar until it's back in its slot.
-            if AX.bool(pw, "AXFullScreen") { hideBar(g); return }
+            if partnerFullScreen { hideBar(g); return }
             area = f.union(pf)
             // Drag tracking compares frames in array order. Focus changes keep the sides in place.
             wids = g.split?.left == tab ? [wid, pwid] : [pwid, wid]
