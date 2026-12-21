@@ -357,6 +357,9 @@ for sibling in [false, true] {
     }
 }
 
+check([0, 1, 2].map { WindowTabs.step(from: $0, by: 1, count: 3) } == [1, 2, 0], "next tab, around the end")
+check([0, 1, 2].map { WindowTabs.step(from: $0, by: -1, count: 3) } == [2, 0, 1], "previous tab, around the start")
+
 for answered in [false, true] {
     for window in [false, true] {
         for waiting in [false, true] {
