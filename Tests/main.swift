@@ -338,6 +338,24 @@ for sibling in [false, true] {
     }
 }
 
+for answered in [false, true] {
+    for window in [false, true] {
+        for waiting in [false, true] {
+            for server in [false, true] {
+                check(WindowTabs.canOpenWindow(answered: answered, hasWindow: window, hasWaitingTab: waiting,
+                                               hasServerWindow: server) == (answered && !window && !waiting && !server),
+                      "open a new window: answered \(answered), window \(window), waiting tab \(waiting), server \(server)")
+            }
+        }
+    }
+}
+do {
+    var asked = false
+    func server() -> Bool { asked = true; return false }
+    _ = WindowTabs.canOpenWindow(answered: true, hasWindow: true, hasWaitingTab: false, hasServerWindow: server())
+    check(!asked, "the window server isn't asked about an app that has a window")
+}
+
 do {
     let launch = Date(timeIntervalSince1970: 1_000)
     let freed = SavedFreedWindow(wid: 42, bid: "com.example.app", pid: 123, launchDate: launch)

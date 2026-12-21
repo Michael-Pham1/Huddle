@@ -33,7 +33,7 @@ enum Timing {
     /// Ask again (with activation) when nothing appeared after this long: a running app, or one still launching.
     static let openRetryRunning: TimeInterval = 1.5
     static let openRetryLaunching: TimeInterval = 4
-    /// Give up opening after this long; the tab stays dim.
+    /// Give up opening after this long; the tab stays dim, or goes if it was added for a new window.
     static let openGiveUp: TimeInterval = 20
     /// Unlocked time to let an app restore its windows and settle their titles.
     static let launchGrace: TimeInterval = 10

@@ -76,6 +76,13 @@ enum WindowTabs {
             resizable && hasMinimizeButton && size.width >= 300 && size.height >= 200
     }
 
+    /// Whether Add Window offers to open a window for a running app. One that didn't answer may have windows,
+    /// and one with a waiting tab opens from that tab. The window server is only asked if the rest passes.
+    static func canOpenWindow(answered: Bool, hasWindow: Bool, hasWaitingTab: Bool,
+                              hasServerWindow: @autoclosure () -> Bool) -> Bool {
+        answered && !hasWindow && !hasWaitingTab && !hasServerWindow()
+    }
+
     /// Candidates are already restricted to groups with this app's tabs.
     static func destination(in groups: [UUID], lastFocused: UUID?, front: UUID?) -> UUID? {
         if let lastFocused, groups.contains(lastFocused) { return lastFocused }

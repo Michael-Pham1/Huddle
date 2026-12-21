@@ -120,7 +120,7 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             buttons.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
         ])
 
-        for section in WindowChoice.sections() {
+        for section in WindowChoice.scan().sections {
             let header = NSTextField(labelWithString: section.name)
             header.font = .systemFont(ofSize: 13, weight: .semibold)
             let icon = NSImageView(image: section.icon ?? NSImage())

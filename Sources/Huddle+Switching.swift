@@ -158,14 +158,29 @@ extension Huddle {
         if app?.isFinishedLaunching != false { request(tab.bid, visibly: false) }
         // Some apps only create a window when asked to reopen in the foreground.
         after(launching ? Timing.openRetryLaunching : Timing.openRetryRunning) { [weak g, weak pending] in
-            guard let g, let pending, g.pendingOpen === pending, !self.screenLocked else { return }
+            guard let g, let pending, g.pendingOpen === pending, !self.screenLocked,
+                  self.groups.contains(where: { $0 === g }) else { return }
             // Another saved window may be open while the clicked one is waiting for its title.
             if self.appWatches[tab.bid]?.restore?.windows.isEmpty != false { self.request(tab.bid, visibly: true) }
         }
-        after(Timing.openGiveUp) { [weak g, weak pending] in
-            guard let g, let pending, g.pendingOpen === pending else { return }
-            g.pendingOpen = nil
-            g.bar.update(g)
+        startOpenDeadline(tab)
+    }
+
+    /// Gives up on the tab's window after a while. A tab added for a new window goes, even if you switched to
+    /// another tab meanwhile; any other stays dimmed. Opening it again starts over. While locked, windows can't
+    /// be seen, so nothing is given up: unlocking restarts the deadline.
+    func startOpenDeadline(_ tab: Tab) {
+        tab.openAttempt += 1
+        let attempt = tab.openAttempt
+        after(Timing.openGiveUp) { [weak tab] in
+            guard let tab, tab.openAttempt == attempt, !self.screenLocked, !Self.sessionIsLocked,
+                  let g = self.groups.first(where: { $0.tabs.contains(tab) }) else { return }
+            if tab.provisional {
+                self.removeClosedTabs([tab], activate: false)
+            } else if g.opening == tab {
+                g.pendingOpen = nil
+                g.bar.update(g)
+            }
         }
     }
 

@@ -50,7 +50,7 @@ Needs macOS 14 or later on a Mac with Apple silicon. To start Huddle when you lo
 | | |
 |---|---|
 | **New group** | Click Huddle's menu bar icon → *New Group…*, tick the windows you want and give the group a name. |
-| **Add a window** | Drag it onto the group's tabs, or click **+**. |
+| **Add a window** | Drag it onto the group's tabs, or click **+**. **+** can also open a window for a running app that has none. |
 | **Switch tabs** | Click a tab, or press **⌘J** / **⌘K** for the previous / next tab. |
 | **Switch groups** | Click a group's icon on the bar, or press **⌘⇧J** / **⌘⇧K**. |
 | **Close or remove** | Rest the pointer on a tab: **×** closes the window, **↗** takes it out of the group and leaves it open. You can also drag a tab off the bar. |

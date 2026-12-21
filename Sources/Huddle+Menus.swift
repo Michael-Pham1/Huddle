@@ -15,7 +15,8 @@ extension Huddle {
     fileprivate func populateAddMenu(_ menu: NSMenu, for g: TabGroup) {
         menu.removeAllItems()
         var moves: [UUID: [NSMenuItem]] = [:]
-        for section in WindowChoice.sections() {
+        let (sections, windowless) = WindowChoice.scan()
+        for section in sections {
             var ungrouped: [NSMenuItem] = []
             for choice in section.windows {
                 let owner = tab(for: choice.wid)?.group
@@ -39,6 +40,15 @@ extension Huddle {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             menu.addItem(.sectionHeader(title: "Move from \(other.name)"))
             items.forEach(menu.addItem)
+        }
+        if !windowless.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "Open a New Window"))
+            for app in windowless {
+                menu.addItem(ActionItem(app.name, image: app.icon) { [weak g] in
+                    if let g { Huddle.shared.openWindow(of: app.bid, in: g) }
+                })
+            }
         }
         if menu.items.isEmpty { menu.addItem(disabledItem("No other windows are open")) }
         menu.addItem(.separator())
