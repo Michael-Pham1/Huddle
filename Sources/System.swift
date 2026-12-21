@@ -207,6 +207,10 @@ enum Screens {
     static func roomForBar(_ r: CGRect, _ room: Room) -> CGRect {
         visibleAX(for: r).map { Geometry.fit(r, room: room, in: $0) } ?? r
     }
+    /// Where a frame saved earlier goes on the screens there are now (see Geometry.restored).
+    static func restored(_ r: CGRect, _ room: Room) -> CGRect {
+        visibleAX(for: r).map { Geometry.restored(r, room: room, in: $0) } ?? r
+    }
     /// Keeps a window clear of its tabs on its screen (see Geometry.clear).
     static func clampBelowBar(_ f: CGRect, previous: CGRect?, room: Room) -> CGRect {
         visibleAX(for: f).map { Geometry.clear(f, previous: previous, room: room, in: $0) } ?? f

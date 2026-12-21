@@ -634,7 +634,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             if let w = s.sidebarWidth { g.sidebarWidth = Geometry.snapWidth(CGFloat(w)) }
             // Saved under a shorter tab bar (or none, or a narrower sidebar), the frame may reach into
             // the tabs' space.
-            g.frame = s.frame.map { Screens.clampBelowBar($0, previous: nil, room: g.room) }
+            g.frame = s.frame.map { Screens.restored($0, g.room) }
             if let ids = r.split, let left = g.tab(ids[0]), let right = g.tab(ids[1]) {
                 g.split = Split(left: left, right: right, ratio: CGFloat(min(max(s.ratio ?? 0.5, 0.1), 0.9)))
                 g.validateSplit()

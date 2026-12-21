@@ -100,6 +100,19 @@ do {
     same(Geometry.clear(ok, previous: nil, room: Room(top: barHeight), in: screen), ok, "clear leaves a window that's clear alone")
 }
 
+// MARK: Geometry.restored
+
+do {
+    let room = Room(left: 52), size = CGSize(width: 800, height: 600)
+    for (x, y, side) in [(1700, 100, "right"), (-1500, 100, "left"), (200, 1200, "below"), (200, -1100, "above"), (200, 900, "nearly below")] {
+        let f = Geometry.restored(CGRect(origin: CGPoint(x: x, y: y), size: size), room: room, in: screen)
+        check(screen.contains(f) && f.minX >= 52, "a frame from a display that's gone (\(side)) comes back on screen: \(f)")
+        check(f.size == size, "and keeps its size (\(side))")
+    }
+    let partly = CGRect(x: 900, y: 200, width: 800, height: 600)
+    same(Geometry.restored(partly, room: room, in: screen), partly, "a frame partly off the screen stays where it was")
+}
+
 // MARK: Geometry: sidebar width, split ratio, edge drags
 
 same(Geometry.snapWidth(20), sidebarIconsOnly, "snap: narrow → icons")
