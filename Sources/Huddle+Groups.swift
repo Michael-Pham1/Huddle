@@ -28,7 +28,8 @@ extension Huddle {
         let removed = g.tabs.filter { !kept.contains($0) }
         let released = removed.map { ($0, recordRelease($0)) }
         let transfers = additions.map { choice, app in (choice, app, tab(for: choice.wid)?.tab) }
-        detachTabs(Set(removed + transfers.compactMap { $0.2 }), activate: false)
+        detachTabs(Set(removed), activate: false)
+        detachTabs(Set(transfers.compactMap { $0.2 }), activate: false, keepsFocus: false)
         if group == nil { groups.append(g) }
         for (choice, app, existing) in transfers { attach(choice, app: app, existing: existing, to: g) }
         g.title = title ?? (g.tabs.isEmpty ? g.title : nil)
@@ -51,7 +52,7 @@ extension Huddle {
         guard groups.contains(where: { $0 === g }), let app = choice.currentApp else { return }
         let existing = tab(for: choice.wid)
         guard existing?.group !== g else { return }
-        if let existing { detachTabs([existing.tab], activate: false) }
+        if let existing { detachTabs([existing.tab], activate: false, keepsFocus: false) }
         attach(choice, app: app, existing: existing?.tab, to: g)
         g.syncedFrame = nil
         switchTo(g, g.tabs.count - 1, activate: true)
