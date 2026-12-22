@@ -14,7 +14,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     var switchTarget: Tab?
     var appWatches: [String: AppWatch] = [:]
     var parked = Set<CGWindowID>()
-    var freed: [CGWindowID: FreedWindow] = [:]
+    var freed: [CGWindowID: FreedWindow] = [:] { didSet { watchWindowsSoon() } }
     var lastFocused: [String: UUID] = [:]
     var lastFront: String?          // the app that was frontmost before the latest activation
     /// The app that last lost the front, and when. Quitting the front app (or closing its last window)
@@ -209,8 +209,8 @@ final class Huddle: NSObject, NSMenuDelegate {
         guard trusted, !groups.isEmpty || !freed.isEmpty else { return }
         var all = tick % 5 == 0                                     // every group once a second
         if tick % 8 == 0, DockBadges.poll(groupedBids) { all = true }   // unread badges, every 1.6 s
-        // Windows closed in the background, every 5 s. (Closing the window you're looking at is
-        // caught the moment it happens; see AppWatch.)
+        // A fallback, every 5 s: WindowEvents and AppWatch catch closes as they happen, but a native tab merge
+        // can go unreported, and so can a close while the app doesn't answer.
         if tick % 25 == 0 {
             let tabs = groups.flatMap(\.tabs)
             checkClosedWindows(tabs, verifyAX: tabs, freedIDs: Array(freed.keys))
@@ -345,6 +345,18 @@ final class Huddle: NSObject, NSMenuDelegate {
         tabsByWID = nil
         cachedGroupedBids = nil
         cachedNonemptyGroups = nil
+        watchWindowsSoon()
+    }
+
+    private var watchingWindowsSoon = false
+    /// Tabs and freed windows often change several at a time; the window server hears about the result once.
+    private func watchWindowsSoon() {
+        guard !watchingWindowsSoon else { return }
+        watchingWindowsSoon = true
+        DispatchQueue.main.async {
+            self.watchingWindowsSoon = false
+            WindowEvents.watch(Set(self.groups.flatMap { $0.tabs.compactMap(\.wid) }).union(self.freed.keys))
+        }
     }
 
     /// The tab whose window is `wid`, and its group.

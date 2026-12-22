@@ -271,6 +271,22 @@ extension Huddle {
             ?? AX.elements(watch.application, kAXWindowsAttribute).first { AX.windowID($0) == wid }
     }
 
+    /// Tracked windows that left the screen (see WindowEvents): closed, hidden, minimized or behind a native tab.
+    /// Only a closed one is destroyed or has an invalid AX element, so the others stop here.
+    func windowsLeftScreen(_ gone: [CGWindowID: Bool]) {
+        guard trusted, !screenLocked else { return }
+        func mayBeClosed(_ wid: CGWindowID, _ bid: String, _ window: AXUIElement?) -> Bool {
+            if gone[wid] == true { return true }
+            guard let window, Apps.running(bid)?.isHidden == false else { return false }
+            return AX.isInvalidWindow(window)
+        }
+        let tabs = gone.keys.compactMap { wid in tab(for: wid)?.tab }.filter { tab in tab.wid.map { mayBeClosed($0, tab.bid, tab.window) } == true }
+        let freedIDs = gone.keys.filter { wid in freed[wid].map { mayBeClosed(wid, $0.saved.bid, $0.window) } == true }
+        guard !tabs.isEmpty || !freedIDs.isEmpty else { return }
+        checkClosedWindows(tabs, verifyAX: tabs, freedIDs: freedIDs,
+                           activate: tabs.contains { Apps.running($0.bid)?.isActive == true })
+    }
+
     func checkClosedWindows(_ tabs: [Tab], verifyAX: [Tab], freedIDs: [CGWindowID] = [], activate: Bool = false,
                             checkNative: Bool = true) {
         guard !screenLocked else { return }
