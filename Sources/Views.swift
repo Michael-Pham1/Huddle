@@ -37,6 +37,114 @@ final class ActionItem: NSMenuItem {
     @objc private func fire() { handler() }
 }
 
+/// A row that shows or hides the menu items below it, in place: a click toggles them and the menu stays open,
+/// like "Other Networks" in the Wi-Fi menu. An ordinary item always closes its menu, so this one has a view.
+/// Starts collapsed. Add `items` to the menu right after it.
+final class DisclosureItem: NSMenuItem {
+    private let items: [NSMenuItem]
+    private(set) var expanded = false
+
+    init(_ title: String, image: NSImage, items: [NSMenuItem]) {
+        self.items = items
+        super.init(title: title, action: #selector(toggle), keyEquivalent: "")   // without an action it'd be disabled
+        target = self
+        self.image = image
+        for item in items {
+            item.isHidden = true
+            item.indentationLevel = 1
+        }
+        view = DisclosureRow(title: title, icon: image)
+    }
+    required init(coder: NSCoder) { fatalError() }
+
+    @objc func toggle() {
+        expanded.toggle()
+        for item in items { item.isHidden = !expanded }
+        view?.needsDisplay = true
+    }
+}
+
+/// Draws a `DisclosureItem` like the ordinary items around it, with a chevron at the trailing edge.
+private final class DisclosureRow: NSView {
+    // AppKit doesn't share its menu metrics; these match an ordinary item with a 16 pt image.
+    private static let height: CGFloat = if #available(macOS 26, *) { 24 } else { 22 }
+    private static let highlightRadius: CGFloat = if #available(macOS 26, *) { 8 } else { 4 }
+    private static let margin: CGFloat = if #available(macOS 26, *) { 16 } else { 14 }
+    private static let iconSide: CGFloat = 16
+    private static let titleX = margin + iconSide + 6
+    private static let chevronWidth: CGFloat = 12
+    private static let chevronGap: CGFloat = 12
+    /// A longer name is cut off, unless other items make the menu wider.
+    private static let maxWidth: CGFloat = 320
+    private static let font = NSFont.menuFont(ofSize: 0)
+
+    private let title: String
+    private let icon: NSImage
+    private var item: DisclosureItem? { enclosingMenuItem as? DisclosureItem }
+
+    init(title: String, icon: NSImage) {
+        self.title = title
+        self.icon = icon
+        let text = ceil((title as NSString).size(withAttributes: [.font: Self.font]).width)
+        let width = Self.titleX + text + Self.chevronGap + Self.chevronWidth + Self.margin
+        super.init(frame: NSRect(x: 0, y: 0, width: min(width, Self.maxWidth), height: Self.height))
+        autoresizingMask = .width   // follows the menu's width
+        setAccessibilityElement(true)
+        setAccessibilityRole(.disclosureTriangle)
+        setAccessibilityLabel(title)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { toggle() }
+    }
+
+    private func toggle() {
+        item?.toggle()
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
+    override func accessibilityValue() -> Any? { item?.expanded == true ? 1 : 0 }
+    override func isAccessibilityExpanded() -> Bool { item?.expanded == true }
+    override func accessibilityPerformPress() -> Bool { toggle(); return true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let highlighted = item?.isHighlighted == true
+        if highlighted {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: Self.highlightRadius, yRadius: Self.highlightRadius).fill()
+        }
+        let color: NSColor = highlighted ? .selectedMenuItemTextColor : .labelColor
+        drawTemplate(icon, in: NSRect(x: Self.margin, y: (bounds.height - Self.iconSide) / 2, width: Self.iconSide, height: Self.iconSide), color: color)
+
+        let chevron = NSRect(x: bounds.width - Self.margin - Self.chevronWidth, y: 0, width: Self.chevronWidth, height: bounds.height)
+        if let symbol = NSImage(systemSymbolName: item?.expanded == true ? "chevron.down" : "chevron.right", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold)) {
+            let size = symbol.size
+            drawTemplate(symbol, in: NSRect(x: chevron.midX - size.width / 2, y: chevron.midY - size.height / 2,
+                                            width: size.width, height: size.height),
+                         color: highlighted ? color : .secondaryLabelColor)
+        }
+
+        let style = NSMutableParagraphStyle()
+        style.lineBreakMode = .byTruncatingTail
+        let lineHeight = ceil(Self.font.ascender - Self.font.descender)
+        let width = max(0, chevron.minX - Self.chevronGap - Self.titleX)
+        (title as NSString).draw(in: NSRect(x: Self.titleX, y: ((bounds.height - lineHeight) / 2).rounded(), width: width, height: lineHeight),
+                                 withAttributes: [.font: Self.font, .foregroundColor: color, .paragraphStyle: style])
+    }
+
+    /// Draws `image`'s shape in `color`, as a menu does with a template image.
+    private func drawTemplate(_ image: NSImage, in rect: NSRect, color: NSColor) {
+        NSImage(size: rect.size, flipped: false) { r in
+            image.draw(in: r)
+            color.set()
+            r.fill(using: .sourceIn)
+            return true
+        }.draw(in: rect)
+    }
+}
+
 func disabledItem(_ title: String) -> NSMenuItem {
     let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
     i.isEnabled = false

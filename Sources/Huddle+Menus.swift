@@ -35,12 +35,6 @@ extension Huddle {
                 ungrouped.forEach(menu.addItem)
             }
         }
-        for other in groups {
-            guard let items = moves[other.id] else { continue }
-            if !menu.items.isEmpty { menu.addItem(.separator()) }
-            menu.addItem(.sectionHeader(title: "Move from \(other.name)"))
-            items.forEach(menu.addItem)
-        }
         if !windowless.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             menu.addItem(.sectionHeader(title: "Open a New Window"))
@@ -48,6 +42,16 @@ extension Huddle {
                 menu.addItem(ActionItem(app.name, image: app.icon) { [weak g] in
                     if let g { Huddle.shared.openWindow(of: app.bid, in: g) }
                 })
+            }
+        }
+        // Windows in other groups come last, folded away under a row for each group.
+        let movable = groups.compactMap { other in moves[other.id].map { (group: other, items: $0) } }
+        if !movable.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            menu.addItem(.sectionHeader(title: "Move from Another Group"))
+            for (other, items) in movable {
+                menu.addItem(DisclosureItem(other.name, image: GroupIcon.image(for: other), items: items))
+                items.forEach(menu.addItem)
             }
         }
         if menu.items.isEmpty { menu.addItem(disabledItem("No other windows are open")) }
