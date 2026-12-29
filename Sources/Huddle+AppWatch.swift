@@ -17,7 +17,8 @@ extension Huddle {
             if watch.pid != app.processIdentifier,
                NSRunningApplication(processIdentifier: watch.pid)?.isTerminated == false { return nil }
         }
-        let watch = AppWatch(bid: bid, pid: app.processIdentifier, launchDate: app.launchDate)
+        let watch = AppWatch(bid: bid, pid: app.processIdentifier, launchDate: app.launchDate,
+                             version: Apps.version(app))
         appWatches[bid] = watch
         return watch
     }
@@ -347,6 +348,7 @@ extension Huddle {
         guard !Self.sessionIsLocked else { return }
         let releasedApps = Set(closedFreed.compactMap(forgetFreedWindow))
         if !closed.isEmpty {
+            noteWindowsClosed(closed)
             removeClosedTabs(closed, activate: activate)
         } else {
             stopWatchingUnusedApps()
@@ -375,65 +377,5 @@ extension Huddle {
         else if let app = Apps.running(tab.bid) { putAway(tab.bid, app: app) }
         refreshAll()
         save()
-    }
-
-    func removeClosedTabs(_ closed: Set<Tab>, activate: Bool) {
-        noteTabsClosing()
-        detachTabs(closed, activate: activate)
-        for bid in Set(closed.map(\.bid)) where !groups.contains(where: { $0.presentation?.previous?.bid == bid }) {
-            if let app = Apps.running(bid) { putAway(bid, app: app) }
-        }
-        stopWatchingUnusedApps()
-        updateHotKeys()
-        refreshAll()
-        save()
-    }
-
-    /// Detaches a batch by identity. Callers finish their changes before publishing the new groups.
-    /// `keepsFocus`: a removed tab that was in front hands the focus to its group's next tab. Not when it's moving to
-    /// another group, which shows it itself: the next tab's app would come up later and take the focus from it.
-    func detachTabs(_ removedTabs: Set<Tab>, activate: Bool, keepsFocus: Bool = true, nativeMerge: Bool = false,
-                    replacements: [Tab: Tab] = [:]) {
-        guard !removedTabs.isEmpty else { return }
-        for g in groups {
-            let removed = g.tabs.filter(removedTabs.contains)
-            guard !removed.isEmpty else { continue }
-            let oldActive = g.activeTab
-            let shown = g.shownTabs
-            if removed.count == g.tabs.count, g.title == nil { g.title = g.name }
-            let partner = oldActive.flatMap { g.partner(of: $0) }
-            let lostShown = shown.contains(where: removedTabs.contains) || partner.map(removedTabs.contains) == true
-            let selected = oldActive.flatMap { replacements[$0] }.flatMap { g.tabs.contains($0) ? $0 : nil }
-            let next = selected ?? (oldActive.map(removedTabs.contains) == true
-                ? nextAfterClosing(g, g.activeIndex, excluding: removedTabs).map { g.tabs[$0] } : oldActive)
-            if let s = g.split, removedTabs.contains(s.left) || removedTabs.contains(s.right) {
-                g.endSplit()
-            }
-            // Switch before removing tabs so the original frame and split curtain still have their old state.
-            if !nativeMerge, lostShown, let next, let i = g.tabs.firstIndex(of: next) {
-                let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                let justLost = frontLost.flatMap { Date().timeIntervalSince($0.at) < Timing.frontLostRecently ? $0.bid : nil }
-                switchTo(g, i, activate: activate || keepsFocus && removed.contains { $0.bid == front || $0.bid == justLost })
-            }
-            if let presentation = g.presentation, removedTabs.contains(presentation.tab) {
-                g.endPresentation()
-            }
-            for tab in removed {
-                if let wid = tab.wid { parked.remove(wid) }
-                appWatches[tab.bid]?.forget(tab)
-                g.onScreen[tab] = nil
-                if let covered = whenCovered.removeValue(forKey: tab) { DispatchQueue.main.async(execute: covered) }
-                if lastFocused[tab.bid] == tab.id { lastFocused[tab.bid] = nil }
-                if g.opening == tab { g.pendingOpen = nil }
-            }
-            let oldIndex = g.activeIndex
-            g.tabs.removeAll(where: removedTabs.contains)
-            // Without a next tab, the one that moved into the old position (or the new last one).
-            g.activeTab = next.flatMap { g.tabs.contains($0) ? $0 : nil }
-                ?? (g.tabs.isEmpty ? nil : g.tabs[min(oldIndex, g.tabs.count - 1)])
-            if nativeMerge, lostShown, selected == nil, let next, next.bid != oldActive?.bid {
-                switchTo(g, g.activeIndex, activate: false)
-            }
-        }
     }
 }

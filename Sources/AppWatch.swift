@@ -6,6 +6,8 @@ final class AppWatch {
     let bid: String
     let pid: pid_t
     let launchDate: Date?
+    /// Read now: an updater can replace the app before it quits.
+    let version: String?
     let application: AXUIElement
     private let observer: AXObserver
     private var tabs: [AXUIElement: Tab] = [:]
@@ -23,7 +25,7 @@ final class AppWatch {
     private static let windowNotes = visibilityNotes + [kAXTitleChangedNotification]
     private static let movementNotes = [kAXMovedNotification, kAXResizedNotification]
 
-    init?(bid: String, pid: pid_t, launchDate: Date?) {
+    init?(bid: String, pid: pid_t, launchDate: Date?, version: String?) {
         var result: AXObserver?
         let error = AXObserverCreate(pid, { _, element, note, context in
             guard let context else { return }
@@ -34,6 +36,7 @@ final class AppWatch {
         self.bid = bid
         self.pid = pid
         self.launchDate = launchDate
+        self.version = version
         application = AXUIElementCreateApplication(pid)
         observer = result
         AXUIElementSetMessagingTimeout(application, AX.registrationTimeout)

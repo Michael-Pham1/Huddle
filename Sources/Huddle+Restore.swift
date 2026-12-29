@@ -193,9 +193,14 @@ extension Huddle {
             }
             for (g, tab) in bound where !tab.minimized && g.opening == nil && g.presentation == nil &&
                 (g.activeTab == tab || g.partner(of: tab) == g.activeTab && g.isSplitShowing) {
-                if shown.insert(g.id).inserted { switchTo(g, g.activeIndex, activate: false) }
+                guard shown.insert(g.id).inserted else { continue }
+                // Back as the other side of the pair that's showing: next to its partner, not on the Space you're on.
+                if g.activeTab != tab, !app.isActive { bring(tab, in: g, app: app, to: space(of: g)) }
+                switchTo(g, g.activeIndex, activate: false)
             }
-            if !bound.isEmpty { putAway(bid, app: app) }
+            // You opened it yourself (from the Dock, say): its group follows, instead of the app hiding under you.
+            // Its focused window may only settle after this, and then the focus event does the same.
+            if !bound.isEmpty { app.isActive ? followShownApp(app, watch: watch) : putAway(bid, app: app) }
         }
         if dropped.isEmpty {
             refreshAll()

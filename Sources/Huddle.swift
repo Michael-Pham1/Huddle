@@ -17,12 +17,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     var freed: [CGWindowID: FreedWindow] = [:] { didSet { watchWindowsSoon() } }
     var lastFocused: [String: UUID] = [:]
     var lastFront: String?          // the app that was frontmost before the latest activation
-    /// The app that last lost the front, and when. Quitting the front app (or closing its last window)
-    /// makes macOS activate another one, often another group's app behind it, and that activation arrives
-    /// first: the closed tab is removed while handling it. Measured with Discord: its window vanishes,
-    /// the next app activates, Discord deactivates, and it terminates 7 ms later. detachTabs uses this to
-    /// bring the group's next tab to the front, as if the app were still in front.
-    var frontLost: (bid: String, at: Date)?
+    var departures = Departures()
     var trusted = false
     private(set) var screenLocked = false
     private var needsInitialRestore = true
@@ -34,8 +29,6 @@ final class Huddle: NSObject, NSMenuDelegate {
     var displayLink: CADisplayLink?
     var mouseMonitor: Any?
     private var lastSaved: [SavedGroup]?
-    /// The groups as they were before the latest run of closing tabs, and when its last one closed (see stop).
-    private var beforeClosing: (groups: [SavedGroup], last: Date)?
     var hotKeys: [EventHotKeyRef?] = []
     var groupHotKeys: [EventHotKeyRef?] = []
     /// The group whose app was in front last: where ⌘⇧J/⌘⇧K start from when no grouped app is in front.
@@ -70,6 +63,7 @@ final class Huddle: NSObject, NSMenuDelegate {
 
         load()
         loadFreedWindows()
+        loadDepartures()
         registerHotKeys()
         if !screenLocked { _ = DockBadges.poll(groupedBids) }
 
@@ -109,17 +103,8 @@ final class Huddle: NSObject, NSMenuDelegate {
         fastTimer = t
     }
 
-    /// Call before tabs go because their window or app did. In a logout or restart the other apps can quit before
-    /// Huddle, taking their tabs along, and nothing says so ahead of time: `willPowerOffNotification` only comes
-    /// with Huddle's own quit event. So the groups from before the closing started are kept for `stop`.
-    func noteTabsClosing() {
-        let now = Date()
-        if let run = beforeClosing, now.timeIntervalSince(run.last) < Timing.sessionEndRun { beforeClosing?.last = now }
-        else { beforeClosing = (savedGroups(), now) }
-    }
-
     func stop(sessionEnding: Bool) {
-        if sessionEnding, let run = beforeClosing, Date().timeIntervalSince(run.last) < Timing.sessionEndRun {
+        if sessionEnding, let run = departures.beforeClosing, Date().timeIntervalSince(run.last) < Timing.sessionEndRun {
             write(run.groups)
         } else {
             save()
@@ -141,6 +126,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     func restoreGroups() {
         guard !screenLocked else { return }
         needsInitialRestore = false
+        putBackReturnedApps()
         restoreRunningApps(present: false)
         saveFreedWindows()
         for g in groups where g.activeTab?.window != nil && g.activeTab?.minimized == false { switchTo(g, g.activeIndex, activate: false) }
@@ -168,6 +154,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         if needsInitialRestore {
             restoreGroups()
         } else {
+            putBackReturnedApps()
             restoreRunningApps(present: true)
             refreshAll()
         }
@@ -510,19 +497,6 @@ final class Huddle: NSObject, NSMenuDelegate {
         return frames.values.reduce(CGRect.null) { $0.union($1) }
     }
 
-    /// Prefer the surviving side of the split, then the nearest tab with a window.
-    func nextAfterClosing(_ g: TabGroup, _ i: Int, excluding: Set<Tab> = []) -> Int? {
-        if g.tabs.indices.contains(i), let p = g.partner(of: g.tabs[i]), !excluding.contains(p),
-           let pi = g.tabs.firstIndex(of: p), g.available(p) { return pi }
-        return g.tabs.indices
-            .filter { index in
-                let tab = g.tabs[index]
-                return index != i && !excluding.contains(tab) &&
-                    (g.available(tab) || (tab.window != nil && tab.wid.map(parked.contains) == true))
-            }
-            .min { abs($0 - i) < abs($1 - i) }
-    }
-
     /// Match the group frame after it moves, including siblings stacked behind the active window.
     func syncPutAwayFrames() {
         guard trusted, !screenLocked, NSEvent.pressedMouseButtons == 0, Date() > suppressUntil else { return }
@@ -550,7 +524,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             reconnectKnownWindows(app, bid: bid)
             if let watch = appWatches[bid], watch.pid == app.processIdentifier { appFocusChanged(app, watch: watch, activated: true) }
         }
-        if let previous = lastFront, previous != bid { frontLost = (previous, Date()) }
+        if let previous = lastFront, previous != bid { noteFrontLost(previous) }
         lastFront = bid
         updateHotKeys()
         refreshAll()
@@ -593,22 +567,11 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     @objc func appLaunched(_ n: Notification) {
         guard trusted, !screenLocked, let app = n.app,
-              let bid = app.bundleIdentifier, groupedBids.contains(bid) else { return }
+              let bid = app.bundleIdentifier else { return }
+        putBackTabs(of: app, bid: bid)
+        guard groupedBids.contains(bid) else { return }
         startRestore(app, bid: bid, present: true)
         refreshAll()
-    }
-
-    @objc func appTerminated(_ n: Notification) {
-        guard let app = n.app,
-              let bid = app.bundleIdentifier else { return }
-        let released = freed.values.filter { $0.saved.bid == bid && $0.saved.pid == app.processIdentifier }.map(\.saved.wid)
-        for wid in released { forgetFreedWindow(wid) }
-        if !released.isEmpty { saveFreedWindows() }
-        guard appWatches[bid].map({ $0.pid == app.processIdentifier }) ?? true else { return }
-        appWatches[bid]?.finishRestore()
-        appWatches[bid] = nil
-        let tabs = tabs(of: bid).map(\.tab)
-        if !tabs.isEmpty { removeClosedTabs(Set(tabs), activate: false) }
     }
 
     // MARK: Persistence
@@ -619,7 +582,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         write(savedGroups())
     }
 
-    private func savedGroups() -> [SavedGroup] {
+    func savedGroups() -> [SavedGroup] {
         groups.map { g in
             let tabs = g.tabs.filter { !$0.provisional }      // a window that never opens leaves nothing behind
             let bids = TabGroup.bids(of: tabs)
