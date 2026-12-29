@@ -57,6 +57,7 @@ extension Huddle {
     func show(_ g: TabGroup, _ index: Int, _ app: NSRunningApplication, activate: Bool) {
         let previous = g.activeTab
         let tab = g.tabs[index]
+        tab.closeAsked = false
         let home = activate ? space(of: g) : nil
         let wasDocked = g.docked
         g.activeTab = tab
@@ -212,7 +213,7 @@ extension Huddle {
     /// If the tab's window is on another Space, moves the app's windows onto the group's Space before
     /// it's shown. Otherwise macOS would jump to that Space. Only done when you switch tabs yourself
     /// (click, ⌘J/⌘K, menus): after a ⌘Tab, macOS has already taken you to the app's Space.
-    private func bring(_ tab: Tab, in group: TabGroup, app: NSRunningApplication, to space: UInt64) {
+    func bring(_ tab: Tab, in group: TabGroup, app: NSRunningApplication, to space: UInt64) {
         guard !groups.contains(where: { $0 !== group && $0.tab(of: tab.bid) != nil }),
               !freed.values.contains(where: { $0.saved.bid == tab.bid }) else { return }
         let pid = app.processIdentifier
@@ -380,6 +381,7 @@ extension Huddle {
                 let set = AX.nativeTabSet(selected)
                 if let set { self.appWatches[tab.bid]?.nativeTabs[wid] = set }
                 guard AX.close(selected) else { return }
+                tab.closeAsked = true
                 guard set != nil, let watch = self.appWatches[tab.bid], let app = Apps.running(tab.bid) else { break }
                 self.reconcileNativeTabs(watch, app: app)
             }

@@ -29,6 +29,14 @@ enum Timing {
     /// front (see `frontLost`). Not a wait: only compared against.
     static let frontLostRecently: TimeInterval = 1
 
+    // Apps that quit and come back
+    /// An app back within this long of quitting gets its tabs back (owner's call: about 2 minutes). Only compared
+    /// against, when it returns.
+    static let quitReturn: TimeInterval = 120
+    /// Many apps close their windows just before they quit (Orca: 0.3 s). Windows closed this soon before count as
+    /// open when it quit.
+    static let closedBeforeQuit: TimeInterval = 2
+
     // Opening an app that isn't open (or has no window)
     /// Ask again (with activation) when nothing appeared after this long: a running app, or one still launching.
     static let openRetryRunning: TimeInterval = 1.5

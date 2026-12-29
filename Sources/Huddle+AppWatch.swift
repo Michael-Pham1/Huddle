@@ -17,7 +17,8 @@ extension Huddle {
             if watch.pid != app.processIdentifier,
                NSRunningApplication(processIdentifier: watch.pid)?.isTerminated == false { return nil }
         }
-        let watch = AppWatch(bid: bid, pid: app.processIdentifier, launchDate: app.launchDate)
+        let watch = AppWatch(bid: bid, pid: app.processIdentifier, launchDate: app.launchDate,
+                             version: Apps.version(app))
         appWatches[bid] = watch
         return watch
     }
@@ -347,6 +348,7 @@ extension Huddle {
         guard !Self.sessionIsLocked else { return }
         let releasedApps = Set(closedFreed.compactMap(forgetFreedWindow))
         if !closed.isEmpty {
+            noteWindowsClosed(closed)
             removeClosedTabs(closed, activate: activate)
         } else {
             stopWatchingUnusedApps()

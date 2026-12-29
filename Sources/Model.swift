@@ -15,6 +15,9 @@ final class Tab: Hashable {
     var launchDate: Date?
     var minimized = false
     var missingFrame = false
+    /// Its × was clicked, so it doesn't come back with its app. An app may ask first and stay open: showing the tab
+    /// again clears this.
+    var closeAsked = false
     /// Added for a window that its app has yet to open (see Huddle.openWindow). Until that window binds, the tab
     /// isn't saved, and it leaves the group if the window never comes.
     var provisional = false

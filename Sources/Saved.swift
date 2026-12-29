@@ -106,6 +106,84 @@ enum Departure {
     static func lostFrontByClosing(windowOpen: Bool?, appHidden: Bool, minimized: Bool) -> Bool {
         windowOpen == false && !appHidden && !minimized
     }
+
+    /// Whether an app that quit at `left` and was launched again at `launched` gets its tabs back: it was only gone
+    /// for `window`, or it was updated. The new process can launch shortly before the old one is gone. One that was
+    /// already running well before isn't the app coming back.
+    static func returns(left: Date, launched: Date, within window: TimeInterval, oldVersion: String?, newVersion: String?) -> Bool {
+        let gone = launched.timeIntervalSince(left)
+        guard gone >= -window else { return false }
+        if gone <= window { return true }
+        guard let oldVersion, let newVersion else { return false }
+        return oldVersion != newVersion
+    }
+
+    /// The tab order once `returning` are back among `now`. Each goes after the nearest tab that was before it in
+    /// `old` and is still there, else before the nearest one after it, else last.
+    static func order(_ now: [UUID], returning: Set<UUID>, as old: [UUID]) -> [UUID] {
+        var result = now
+        for (i, id) in old.enumerated() where returning.contains(id) && !result.contains(id) {
+            if let before = old[..<i].last(where: result.contains) {
+                result.insert(id, at: result.firstIndex(of: before)! + 1)
+            } else if let after = old[(i + 1)...].first(where: result.contains) {
+                result.insert(id, at: result.firstIndex(of: after)!)
+            } else {
+                result.append(id)
+            }
+        }
+        return result
+    }
+}
+
+/// An app's tabs from when it quit (UserDefaults `departures`), to put them back if it returns (see Departure.returns).
+struct SavedDeparture: Codable, Equatable {
+    var bid: String
+    var left: Date
+    var version: String?
+    var places: [SavedPlace]
+
+    /// Missing or unreadable data loads as empty.
+    static func load(_ data: Data?) -> [SavedDeparture] {
+        data.flatMap { try? JSONDecoder().decode([SavedDeparture].self, from: $0) } ?? []
+    }
+}
+
+/// Where some tabs were in one group.
+struct SavedPlace: Codable, Equatable {
+    var group: UUID
+    var order: [UUID]              // all of the group's tabs then
+    var tabs: [SavedTab]           // the ones that left, without the window numbers of the run that ended
+    var active: UUID?              // the group's active tab, if it left
+    var split: [UUID]?             // [left, right], if a side left
+    var ratio: Double?
+
+    /// Nil if none of `leaving` is in the group.
+    init?(_ g: SavedGroup, leaving: Set<UUID>) {
+        let all = g.tabs ?? []
+        tabs = all.filter { leaving.contains($0.id) }.map { SavedTab(id: $0.id, bid: $0.bid, title: $0.title) }
+        guard !tabs.isEmpty else { return nil }
+        group = g.id
+        order = all.map(\.id)
+        active = g.activeTab.flatMap { leaving.contains($0) ? $0 : nil }
+        if let sides = g.splitTabs, sides.count == 2, sides.contains(where: leaving.contains) {
+            split = sides
+            ratio = g.ratio
+        }
+    }
+
+    /// One place per group, from what left over a short time, oldest first. An app's windows can close one by one
+    /// before it quits, so how the group was before the first one went counts.
+    static func merged(_ places: [SavedPlace]) -> [SavedPlace] {
+        var result: [SavedPlace] = []
+        for p in places {
+            guard let i = result.firstIndex(where: { $0.group == p.group }) else { result.append(p); continue }
+            result[i].order = Departure.order(result[i].order, returning: Set(p.order), as: p.order)
+            result[i].tabs += p.tabs.filter { t in !result[i].tabs.contains { $0.id == t.id } }
+            result[i].active = result[i].active ?? p.active
+            if result[i].split == nil { (result[i].split, result[i].ratio) = (p.split, p.ratio) }
+        }
+        return result
+    }
 }
 
 enum TabRestore {

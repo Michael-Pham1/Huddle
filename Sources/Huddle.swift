@@ -63,6 +63,7 @@ final class Huddle: NSObject, NSMenuDelegate {
 
         load()
         loadFreedWindows()
+        loadDepartures()
         registerHotKeys()
         if !screenLocked { _ = DockBadges.poll(groupedBids) }
 
@@ -125,6 +126,7 @@ final class Huddle: NSObject, NSMenuDelegate {
     func restoreGroups() {
         guard !screenLocked else { return }
         needsInitialRestore = false
+        putBackReturnedApps()
         restoreRunningApps(present: false)
         saveFreedWindows()
         for g in groups where g.activeTab?.window != nil && g.activeTab?.minimized == false { switchTo(g, g.activeIndex, activate: false) }
@@ -152,6 +154,7 @@ final class Huddle: NSObject, NSMenuDelegate {
         if needsInitialRestore {
             restoreGroups()
         } else {
+            putBackReturnedApps()
             restoreRunningApps(present: true)
             refreshAll()
         }
@@ -564,7 +567,9 @@ final class Huddle: NSObject, NSMenuDelegate {
 
     @objc func appLaunched(_ n: Notification) {
         guard trusted, !screenLocked, let app = n.app,
-              let bid = app.bundleIdentifier, groupedBids.contains(bid) else { return }
+              let bid = app.bundleIdentifier else { return }
+        putBackTabs(of: app, bid: bid)
+        guard groupedBids.contains(bid) else { return }
         startRestore(app, bid: bid, present: true)
         refreshAll()
     }

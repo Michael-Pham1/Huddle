@@ -348,6 +348,13 @@ enum Apps {
         }
         return byBid[bid]
     }
+    /// The version in the app's Info.plist as it is on disk now (`Bundle` would answer from its cache).
+    static func version(_ app: NSRunningApplication) -> String? {
+        guard let url = app.bundleURL?.appendingPathComponent("Contents/Info.plist"), let data = try? Data(contentsOf: url),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        let parts = ["CFBundleShortVersionString", "CFBundleVersion"].compactMap { info[$0] as? String }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
     static func url(_ bid: String) -> URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) }
     private static var fileNames: [String: String] = [:]
     /// Running apps' names. Asking an app for its name goes to LaunchServices every time, and every tab's state

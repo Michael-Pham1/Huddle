@@ -469,6 +469,59 @@ for hidden in [false, true] {
     }
 }
 
+do {
+    let left = Date(timeIntervalSince1970: 10_000)
+    func back(_ after: TimeInterval, _ old: String? = "1.0 1", _ new: String? = "1.0 1") -> Bool {
+        Departure.returns(left: left, launched: left.addingTimeInterval(after), within: 120, oldVersion: old, newVersion: new)
+    }
+    check(back(0.3) && back(120), "back within 2 minutes")
+    check(!back(121), "back later, same version: stays gone")
+    check(back(86_400, "1.0 1", "1.0 2"), "back a day later with a new build")
+    check(!back(86_400, nil, "1.0 2") && !back(86_400, "1.0 1", nil) && !back(86_400, nil, nil),
+          "an unknown version isn't a new one")
+    check(back(-1), "the new process launched before the old one was gone")
+    check(!back(-3_600) && !back(-3_600, "1", "2"), "a second copy that was already running isn't the app coming back")
+}
+
+do {
+    let id = (0..<6).map { _ in UUID() }
+    let a = id[0], b = id[1], c = id[2], d = id[3], new = id[4]
+    func order(_ now: [UUID], _ back: Set<UUID>, _ old: [UUID]) -> [UUID] { Departure.order(now, returning: back, as: old) }
+    check(order([a, c], [b], [a, b, c]) == [a, b, c], "back in the middle")
+    check(order([b, c], [a], [a, b, c]) == [a, b, c], "back at the start")
+    check(order([a, b], [c], [a, b, c]) == [a, b, c], "back at the end")
+    check(order([], [a, b], [a, b]) == [a, b], "back into an empty group")
+    check(order([c, a], [b], [a, b, c]) == [c, a, b], "tabs reordered meanwhile: after the one it followed")
+    check(order([a, new, c], [b], [a, b, c]) == [a, b, new, c], "a tab added meanwhile")
+    check(order([new], [a], [a, b]) == [new, a], "none of its neighbours left: at the end")
+    check(order([c], [a, b, d], [a, b, c, d]) == [a, b, c, d], "several tabs of one app")
+    check(order([a, b], [b], [a, b]) == [a, b], "a tab that's there isn't added twice")
+    check(order(order([c], [a], [a, b, c]), [b], [b, c]) == [a, b, c], "two apps that quit one after the other")
+
+    func tab(_ i: UUID, _ bid: String) -> SavedTab {
+        SavedTab(id: i, bid: bid, wid: 7, pid: 9, launchDate: Date(timeIntervalSince1970: 1), title: "T")
+    }
+    func group(_ tabs: [SavedTab], active: UUID?, split: [UUID]? = nil) -> SavedGroup {
+        SavedGroup(id: d, members: [], active: 0, ratio: split == nil ? nil : 0.3, tabs: tabs, activeTab: active, splitTabs: split)
+    }
+    let whole = group([tab(a, "x"), tab(b, "y"), tab(c, "x")], active: a, split: [a, b])
+    check(SavedPlace(whole, leaving: [new]) == nil, "a group the app isn't in has no place for it")
+    let first = SavedPlace(whole, leaving: [a])!
+    check(first.order == [a, b, c] && first.active == a && first.split == [a, b] && first.ratio == 0.3, "a place keeps order, active and split")
+    check(first.tabs == [SavedTab(id: a, bid: "x", title: "T")], "a place drops the ended run's window number")
+    let other = SavedPlace(whole, leaving: [c])!
+    check(other.active == nil && other.split == nil, "another tab's selection and split aren't the leaving tab's")
+    // Its windows close one by one, then it quits.
+    let merged = SavedPlace.merged([first, SavedPlace(group([tab(b, "y"), tab(c, "x")], active: c), leaving: [c])!])
+    check(merged.count == 1 && merged[0].order == [a, b, c] && merged[0].tabs.map(\.id) == [a, c]
+          && merged[0].active == a && merged[0].split == [a, b], "closed one by one: as before the first closed")
+
+    let departure = SavedDeparture(bid: "x", left: Date(timeIntervalSince1970: 5), version: "1", places: merged)
+    check(SavedDeparture.load(try! JSONEncoder().encode([departure])) == [departure], "a departure round-trips")
+    check(SavedDeparture.load(nil).isEmpty && SavedDeparture.load(Data("nope".utf8)).isEmpty
+          && SavedDeparture.load(Data("[{\"bid\":1}]".utf8)).isEmpty, "bad or missing departures load as empty")
+}
+
 // MARK: Geometry.seamPill / noticeFrame (split controls)
 
 do {
