@@ -521,7 +521,7 @@ final class Huddle: NSObject, NSMenuDelegate {
             reconnectKnownWindows(app, bid: bid)
             if let watch = appWatches[bid], watch.pid == app.processIdentifier { appFocusChanged(app, watch: watch, activated: true) }
         }
-        if let previous = lastFront, previous != bid { departures.frontLost = (previous, Date()) }
+        if let previous = lastFront, previous != bid { noteFrontLost(previous) }
         lastFront = bid
         updateHotKeys()
         refreshAll()

@@ -31,6 +31,19 @@ enum Spaces {
     static func of(_ wid: Int) -> UInt64? {
         (CGSCopySpacesForWindows(cid, 0x7, [wid] as CFArray) as? [UInt64])?.first
     }
+    private typealias OrderedInFn = @convention(c) (Int32, CGWindowID, UnsafeMutablePointer<Bool>) -> Int32
+    private static let orderedIn: OrderedInFn? = {
+        guard let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let f = dlsym(sky, "SLSWindowIsOrderedIn") else { return nil }
+        return unsafeBitCast(f, to: OrderedInFn.self)
+    }()
+    /// Whether a window is open, on whichever Space. A closed one isn't, even if its app keeps it around, and
+    /// neither is a hidden or minimized one. Nil if this macOS can't say.
+    static func isOpen(_ wid: CGWindowID) -> Bool? {
+        var open = false
+        guard let orderedIn, orderedIn(cid, wid, &open) == 0 else { return nil }
+        return open
+    }
     /// Moves one of *our own* windows (the window server refuses this for other apps' windows).
     static func move(_ wid: Int, to space: UInt64) { CGSMoveWindowsToManagedSpace(cid, [wid] as CFArray, space) }
 

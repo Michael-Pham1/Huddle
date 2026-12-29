@@ -98,6 +98,16 @@ struct RestoreGrace {
     }
 }
 
+/// What a tab leaving its group means. Also pure.
+enum Departure {
+    /// Whether an app lost the front because its shown window closed (or it quit), rather than you switching away.
+    /// Then the window is still open, if perhaps on another Space, or it was hidden or minimized. If the window
+    /// server can't say, you stay where you are.
+    static func lostFrontByClosing(windowOpen: Bool?, appHidden: Bool, minimized: Bool) -> Bool {
+        windowOpen == false && !appHidden && !minimized
+    }
+}
+
 enum TabRestore {
     struct Window {
         let wid: CGWindowID

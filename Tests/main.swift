@@ -457,6 +457,18 @@ do {
           grace.expired(at: 637, locked: false), "only unlocked time can reach the drop deadline")
 }
 
+// MARK: Departure: apps that quit
+
+for hidden in [false, true] {
+    for minimized in [false, true] {
+        for open in [nil, false, true] as [Bool?] {
+            check(Departure.lostFrontByClosing(windowOpen: open, appHidden: hidden, minimized: minimized)
+                    == (open == false && !hidden && !minimized),
+                  "lost the front by closing: open \(String(describing: open)), hidden \(hidden), minimized \(minimized)")
+        }
+    }
+}
+
 // MARK: Geometry.seamPill / noticeFrame (split controls)
 
 do {

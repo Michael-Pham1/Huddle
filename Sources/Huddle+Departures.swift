@@ -2,11 +2,11 @@ import AppKit
 
 /// What it was like just before a window or app went. Looked at when its tabs go, and when Huddle quits.
 struct Departures {
-    /// The app that last lost the front, and when. Quitting the front app (or closing its last window)
-    /// makes macOS activate another one, often another group's app behind it, and that activation arrives
-    /// first: the closed tab is removed while handling it. Measured with Discord: its window vanishes,
-    /// the next app activates, Discord deactivates, and it terminates 7 ms later. detachTabs uses this to
-    /// bring the group's next tab to the front, as if the app were still in front.
+    /// The app that last lost the front because its window went, and when. Quitting the front app (or closing its
+    /// last window) makes macOS activate another one, often another group's app behind it, and that activation
+    /// arrives first: the closed tab is removed while handling it. detachTabs uses this to bring the group's next
+    /// tab to the front, as if the app were still in front. Nil when you switched away yourself: whatever that app
+    /// does next, you stay where you are.
     var frontLost: (bid: String, at: Date)?
     /// The groups as they were before the latest run of closing tabs, and when its last one closed (see stop).
     var beforeClosing: (groups: [SavedGroup], last: Date)?
@@ -14,6 +14,17 @@ struct Departures {
 
 /// Tabs leaving their groups: their window closed, their app quit, or they moved.
 extension Huddle {
+    /// Another app came to the front. Asked now, not when the tab goes: by then an app you left on its own and one
+    /// that lost the front by quitting look the same.
+    func noteFrontLost(_ bid: String) {
+        departures.frontLost = nil
+        let shown = groups.flatMap(\.shownTabs).filter { $0.bid == bid }
+        guard let tab = shown.first(where: { $0.id == lastFocused[bid] }) ?? shown.first, let wid = tab.wid,
+              Departure.lostFrontByClosing(windowOpen: Spaces.isOpen(wid), appHidden: Apps.running(bid)?.isHidden == true,
+                                           minimized: tab.minimized) else { return }
+        departures.frontLost = (bid, Date())
+    }
+
     @objc func appTerminated(_ n: Notification) {
         guard let app = n.app,
               let bid = app.bundleIdentifier else { return }
