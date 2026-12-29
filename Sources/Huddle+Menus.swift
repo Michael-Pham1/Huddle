@@ -15,8 +15,8 @@ extension Huddle {
     fileprivate func populateAddMenu(_ menu: NSMenu, for g: TabGroup) {
         menu.removeAllItems()
         var moves: [UUID: [NSMenuItem]] = [:]
-        let (sections, windowless) = WindowChoice.scan()
-        for section in sections {
+        let scan = WindowChoice.scan()
+        for section in scan.sections {
             var ungrouped: [NSMenuItem] = []
             for choice in section.windows {
                 let owner = tab(for: choice.wid)?.group
@@ -35,10 +35,18 @@ extension Huddle {
                 ungrouped.forEach(menu.addItem)
             }
         }
-        if !windowless.isEmpty {
+        if !scan.unresponsive.isEmpty {
+            if !menu.items.isEmpty { menu.addItem(.separator()) }
+            for app in scan.unresponsive {
+                let item = disabledItem("\(app.name) isn’t responding")
+                item.image = app.icon
+                menu.addItem(item)
+            }
+        }
+        if !scan.windowless.isEmpty {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             menu.addItem(.sectionHeader(title: "Open a New Window"))
-            for app in windowless {
+            for app in scan.windowless {
                 menu.addItem(ActionItem(app.name, image: app.icon) { [weak g] in
                     if let g { Huddle.shared.openWindow(of: app.bid, in: g) }
                 })
@@ -150,13 +158,20 @@ extension Huddle {
         // The app you were using before clicking the menu bar icon.
         let front = NSWorkspace.shared.frontmostApplication
         let frontBid = front?.activationPolicy == .regular ? front?.bundleIdentifier : nil
-        let focused = trusted && frontBid.map({ $0 != me }) == true ? front.flatMap(WindowChoice.focused) : nil
-        let wid = focused.flatMap(AX.windowID)
+        var wid: CGWindowID?, addable: WindowChoice?, unresponsive: NSMenuItem?
+        if trusted, let front, let bid = frontBid, bid != me {
+            let answer = AX.ask { () -> (CGWindowID, WindowChoice?)? in
+                guard let window = WindowChoice.focusedWindow(of: front), let id = AX.windowID(window) else { return nil }
+                guard !groups.isEmpty, tab(for: id) == nil, AX.acceptsTab(window, hidden: front.isHidden) else { return (id, nil) }
+                return (id, WindowChoice(app: front, bid: bid, window: window, wid: id))
+            }
+            if let answer { (wid, addable) = (answer?.0, answer?.1) } else {
+                unresponsive = disabledItem("\(Apps.name(bid)) isn’t responding")
+            }
+        }
         let frontGroup = wid.flatMap { tab(for: $0)?.group }
         menu.addItem(ActionItem("New Group…") { GroupEditor.show(editing: nil, preselect: wid) })
-        if frontGroup == nil, !groups.isEmpty, let front, let bid = frontBid, let focused, let wid,
-           AX.acceptsTab(focused, hidden: front.isHidden) {
-            let choice = WindowChoice(app: front, bid: bid, window: focused, wid: wid)
+        if let choice = addable {
             let sub = NSMenu()
             for g in groups {
                 sub.addItem(ActionItem(g.name, image: GroupIcon.image(for: g)) { [weak g] in
@@ -164,6 +179,8 @@ extension Huddle {
                 })
             }
             menu.addItem(submenuItem("Add “\(choice.title)” to", sub))
+        } else if let unresponsive, !groups.isEmpty {
+            menu.addItem(unresponsive)
         }
 
         if !groups.isEmpty {
@@ -191,7 +208,7 @@ extension Huddle {
                 }
             } else {
                 barMenu.addItem(.sectionHeader(title: "Tab Location"))
-                barMenu.addItem(disabledItem("Click a grouped app first"))
+                barMenu.addItem(disabledItem(unresponsive?.title ?? "Click a grouped app first"))
             }
             barMenu.addItem(.separator())
         }

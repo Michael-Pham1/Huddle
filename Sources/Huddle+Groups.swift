@@ -17,11 +17,15 @@ extension Huddle {
         let kept = group?.tabs.filter { tab in
             tab.wid.map { selectedIDs.contains($0) || !listed.contains($0) } ?? true
         } ?? []
-        let additions = selected.compactMap { choice -> (WindowChoice, NSRunningApplication)? in
-            guard tab(for: choice.wid)?.group !== group || group == nil,
-                  let app = choice.currentApp else { return nil }
-            return (choice, app)
+        var additions: [(WindowChoice, NSRunningApplication)] = []
+        var failures: [String] = []
+        for choice in selected where group == nil || tab(for: choice.wid)?.group !== group {
+            switch choice.currentApp() {
+            case .success(let app): additions.append((choice, app))
+            case .failure(let why): failures.append(notAddedReason(choice, why))
+            }
         }
+        reportNotAdded(failures)
         guard title != nil || !kept.isEmpty || !additions.isEmpty else { return }
 
         let g = group ?? TabGroup(tabs: [])
@@ -49,7 +53,12 @@ extension Huddle {
     }
 
     func add(_ choice: WindowChoice, to g: TabGroup) {
-        guard groups.contains(where: { $0 === g }), let app = choice.currentApp else { return }
+        guard groups.contains(where: { $0 === g }) else { return }
+        let app: NSRunningApplication
+        switch choice.currentApp() {
+        case .success(let running): app = running
+        case .failure(let why): return reportNotAdded([notAddedReason(choice, why)])
+        }
         let existing = tab(for: choice.wid)
         guard existing?.group !== g else { return }
         if let existing { detachTabs([existing.tab], activate: false, keepsFocus: false) }
@@ -60,22 +69,58 @@ extension Huddle {
         save()
     }
 
+    private func notAddedReason(_ choice: WindowChoice, _ why: WindowChoice.Unusable) -> String {
+        switch why {
+        case .notResponding: return notResponding(choice.bid)
+        case .gone: return "“\(choice.title)” is no longer available."
+        }
+    }
+
+    private func notResponding(_ bid: String) -> String { "\(Apps.name(bid)) isn’t responding. Try again in a moment." }
+
+    /// Says why windows you picked weren't added. Shown from the run loop, not the main queue, which would stand
+    /// still behind the alert.
+    private func reportNotAdded(_ reasons: [String]) {
+        guard !reasons.isEmpty else { return }
+        var seen = Set<String>()
+        let text = reasons.filter { seen.insert($0).inserted }.joined(separator: "\n")
+        RunLoop.main.perform(inModes: [.common]) {
+            let alert = NSAlert()
+            alert.messageText = reasons.count == 1 ? "Couldn’t add the window" : "Couldn’t add \(reasons.count) windows"
+            alert.informativeText = text
+            NSApp.activate()
+            alert.runModal()
+        }
+    }
+
     /// Asks a running app with no window for one, and adds it to the group. The tab shows as opening until then,
     /// and goes again if no window comes (see startOpenDeadline).
     func openWindow(of bid: String, in g: TabGroup) {
         guard trusted, !screenLocked, groups.contains(where: { $0 === g }), let app = Apps.running(bid) else { return }
+        // Registering with an app that hangs waits out `registrationTimeout` for each notification.
+        guard AX.attempt(limit: AX.messagingTimeout, { _ = WindowChoice.focusedWindow(of: app) }) != nil else {
+            return reportNotAdded([notResponding(bid)])
+        }
         // Watch first, so a window that opens from here on is either found below or reported.
         guard observeApp(app, bid: bid) != nil else { return }
         // It may have opened one since the menu was built.
-        let (windows, _) = WindowChoice.windowElements(of: AX.pickerApplication(app.processIdentifier))
-        for window in windows.reversed() {      // the main window first
-            guard let wid = AX.windowID(window), AX.acceptsTab(window, hidden: app.isHidden) else { continue }
-            if let entry = tab(for: wid), entry.group === g, let i = g.tabs.firstIndex(of: entry.tab) {
+        let hidden = app.isHidden
+        guard let choices = AX.attempt(limit: AX.messagingTimeout, {
+            WindowChoice.windowElements(of: app).elements.reversed().compactMap { window -> WindowChoice? in    // the main window first
+                guard let wid = AX.windowID(window), AX.acceptsTab(window, hidden: hidden) else { return nil }
+                return WindowChoice(app: app, bid: bid, window: window, wid: wid)
+            }
+        }) else {
+            stopWatchingUnusedApps()
+            return reportNotAdded([notResponding(bid)])
+        }
+        for choice in choices {
+            if let entry = tab(for: choice.wid), entry.group === g, let i = g.tabs.firstIndex(of: entry.tab) {
                 switchTo(g, i, activate: true)
                 return
             }
-            let choice = WindowChoice(app: app, bid: bid, window: window, wid: wid)
-            guard choice.currentApp != nil else { continue }
+            // `add` says so if it isn't responding. One that can't be used after all doesn't count as its window.
+            if case .failure(.gone) = choice.currentApp() { continue }
             add(choice, to: g)
             return
         }

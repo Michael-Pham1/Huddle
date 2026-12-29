@@ -120,18 +120,25 @@ final class GroupEditor: NSObject, NSWindowDelegate, NSTextFieldDelegate {
             buttons.widthAnchor.constraint(equalTo: content.widthAnchor, constant: -40),
         ])
 
-        for section in WindowChoice.scan().sections {
-            let header = NSTextField(labelWithString: section.name)
-            header.font = .systemFont(ofSize: 13, weight: .semibold)
-            let icon = NSImageView(image: section.icon ?? NSImage())
-            icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
-            icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
-            let heading = NSStackView(views: [icon, header])
-            list.addArrangedSubview(heading)
+        let scan = WindowChoice.scan()
+        for section in scan.sections {
+            addHeading(section.name, icon: section.icon)
             for choice in section.windows { addRow(choice, preselect: preselect) }
         }
+        // Their tabs aren't listed, so saving leaves the ones in this group alone.
+        for app in scan.unresponsive { addHeading("\(app.name) isn’t responding", icon: app.icon, color: .secondaryLabelColor) }
         updateLetterIcon()
         updateSave()
+    }
+
+    private func addHeading(_ text: String, icon: NSImage?, color: NSColor = .labelColor) {
+        let header = NSTextField(labelWithString: text)
+        header.font = .systemFont(ofSize: 13, weight: .semibold)
+        header.textColor = color
+        let image = NSImageView(image: icon ?? NSImage())
+        image.widthAnchor.constraint(equalToConstant: 16).isActive = true
+        image.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        list.addArrangedSubview(NSStackView(views: [image, header]))
     }
 
     private func addRow(_ choice: WindowChoice, preselect: CGWindowID?) {

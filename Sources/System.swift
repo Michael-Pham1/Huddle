@@ -97,9 +97,11 @@ enum Spaces {
 
 enum AX {
     static let primaryWindowAttributes = [kAXMainWindowAttribute, kAXFocusedWindowAttribute]
-    static func copy(_ el: AXUIElement, _ name: String) -> CFTypeRef? {
+    static func copy(_ el: AXUIElement, _ name: String) -> CFTypeRef? { value(el, name).0 }
+    static func value(_ el: AXUIElement, _ name: String) -> (CFTypeRef?, AXError) {
         var v: CFTypeRef?
-        return read(el) { AXUIElementCopyAttributeValue(el, name as CFString, &v) } == .success ? v : nil
+        let error = read(el) { AXUIElementCopyAttributeValue(el, name as CFString, &v) }
+        return (error == .success ? v : nil, error)
     }
 
     /// Apps that let a request run into `messagingTimeout`, and until when they aren't asked again. Without this,
@@ -115,23 +117,65 @@ enum AX {
     }
     /// Every read goes through here. A hung app's fail at once, like ones that time out.
     private static func read(_ el: AXUIElement, _ request: () -> AXError) -> AXError {
-        if !hung.isEmpty, isHung(pid(of: el)) { return .cannotComplete }
+        if !hung.isEmpty, isHung(pid(of: el)) {
+            attempt?.missed = true
+            return .cannotComplete
+        }
         let start = ProcessInfo.processInfo.systemUptime
+        if let a = attempt {
+            // One missed read already decides the attempt, so the rest aren't waited for.
+            let wait = a.missed ? 0 : min(TimeInterval(a.limit), a.deadline - start)
+            guard wait > 0.01 else {      // a sliver of a millisecond would count as 0, which means no limit of its own
+                attempt?.missed = true
+                return .cannotComplete
+            }
+            AXUIElementSetMessagingTimeout(el, Float(wait))
+        }
         let error = request()
+        if attempt != nil {
+            AXUIElementSetMessagingTimeout(el, 0)       // back to `messagingTimeout`: the element may be kept
+            if error == .cannotComplete { attempt?.missed = true }
+        }
         let now = ProcessInfo.processInfo.systemUptime
         if error == .cannotComplete, now - start > TimeInterval(messagingTimeout) * 0.9, let pid = pid(of: el) {
             hung[pid] = now + hungPause
         }
         return error
     }
+
+    private struct Attempt {
+        let limit: Float
+        let deadline: TimeInterval
+        var missed = false
+    }
+    private static var attempt: Attempt?
+
+    /// Runs `work` with every read in it limited to `limit`, and all of them to `deadline` (system uptime). Nil if the
+    /// app missed any of them, so a partial answer can't pass for a window that's gone or has no title.
+    static func attempt<T>(limit: Float, until deadline: TimeInterval = .infinity, _ work: () -> T) -> T? {
+        attempt = Attempt(limit: limit, deadline: deadline)
+        defer { attempt = nil }
+        let result = work()
+        return attempt?.missed == true ? nil : result
+    }
+    /// Asks one app quickly, then once more with patience. Nil if it still doesn't answer.
+    static func ask<T>(_ work: () -> T) -> T? {
+        attempt(limit: pickerMessagingTimeout, work)
+            ?? attempt(limit: patientTimeout, until: patientDeadline, work)
+    }
+    /// When a second pass starting now has to end, however many apps it asks.
+    static var patientDeadline: TimeInterval { ProcessInfo.processInfo.systemUptime + patientBudget }
+
     /// Known to the element itself; doesn't ask the app.
     private static func pid(of el: AXUIElement) -> pid_t? {
         var pid: pid_t = 0
         return AXUIElementGetPid(el, &pid) == .success ? pid : nil
     }
-    static func element(_ el: AXUIElement, _ name: String) -> AXUIElement? {
-        guard let v = copy(el, name), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-        return (v as! AXUIElement)
+    static func element(_ el: AXUIElement, _ name: String) -> AXUIElement? { elementValue(el, name).0 }
+    static func elementValue(_ el: AXUIElement, _ name: String) -> (AXUIElement?, AXError) {
+        let (v, error) = value(el, name)
+        guard let v, CFGetTypeID(v) == AXUIElementGetTypeID() else { return (nil, error) }
+        return ((v as! AXUIElement), error)
     }
     static func string(_ el: AXUIElement, _ name: String) -> String? { copy(el, name) as? String }
     static func bool(_ el: AXUIElement, _ name: String) -> Bool { (copy(el, name) as? Bool) ?? false }
@@ -139,12 +183,15 @@ enum AX {
         elementList(el, name).0
     }
     static func elementList(_ el: AXUIElement, _ name: String) -> ([AXUIElement], AXError) {
-        var value: CFTypeRef?
-        let error = read(el) { AXUIElementCopyAttributeValue(el, name as CFString, &value) }
+        let (value, error) = value(el, name)
         guard error == .success, let arr = value as? [AnyObject] else { return ([], error) }
         return (arr.compactMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }, error)
     }
+    /// Pickers are interactive and ask every app, so each gets little time at first. Only the ones that miss it are
+    /// asked again, with `patientTimeout` per read and `patientBudget` seconds for all of them together.
     static let pickerMessagingTimeout: Float = 0.1
+    private static let patientBudget: TimeInterval = 1
+    static let patientTimeout: Float = 0.5
     /// How long any other request waits for an app. The system's own limit is several seconds, all of it on the main
     /// thread, so one hung app froze every bar. Busy apps take up to ~175 ms (Catalyst, just after an unhide).
     static let messagingTimeout: Float = 1
@@ -154,17 +201,10 @@ enum AX {
     /// Sets the limit for this process; elements with one of their own keep it.
     static func limitWaiting() { AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), messagingTimeout) }
 
-    /// Picker requests are interactive and can reach apps that are busy or unresponsive.
-    static func pickerApplication(_ pid: pid_t) -> AXUIElement {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, pickerMessagingTimeout)
-        return app
-    }
-
     static func acceptsTab(_ window: AXUIElement, hidden: Bool) -> Bool {
         guard let frame = frame(window) else { return false }
         var resizable = DarwinBoolean(false)
-        AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &resizable)
+        _ = read(window) { AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &resizable) }
         return WindowTabs.accepts(role: string(window, kAXRoleAttribute), subrole: string(window, kAXSubroleAttribute),
                                   hidden: hidden, resizable: resizable.boolValue,
                                   hasMinimizeButton: element(window, kAXMinimizeButtonAttribute) != nil,
@@ -229,7 +269,7 @@ enum AX {
     }
     static func windowID(_ w: AXUIElement) -> CGWindowID? {
         var id: CGWindowID = 0
-        return _AXUIElementGetWindow(w, &id) == .success && id != 0 ? id : nil
+        return read(w) { _AXUIElementGetWindow(w, &id) } == .success && id != 0 ? id : nil      // asks the app too
     }
 }
 
